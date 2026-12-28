@@ -14,7 +14,7 @@ from fastapi import APIRouter, Request
 from mlflow.tracking import MlflowClient
 from sqlalchemy.engine import make_url
 
-from serving_app import config, model_loader
+from serving_app import config, model_loader, scheduler
 from serving_app.monitoring.drift_detector import (
     WINDOW_SIZE,
     assess_drift,
@@ -60,6 +60,8 @@ def system_info():
         "base_epochs": config.BASE_EPOCHS,
         "fine_tune_epochs": config.FINE_TUNE_EPOCHS,
         "fine_tune_lr": config.FINE_TUNE_LR,
+        "api_key_required": bool(os.getenv("API_KEY")),
+        "auto_forecast": scheduler.enabled(),
         "model_source": os.getenv("MODEL_SOURCE", "local"),
         "loading_mode": os.getenv("LOADING_MODE", "lazy"),
     }

@@ -4,11 +4,14 @@ services:
     build:
       context: ..
       dockerfile: serving_app/Dockerfile
-    ports: ["8099:8099"]
+    # 외부에 공개하려면 API_KEY를 설정하고 BIND_ADDRESS=0.0.0.0으로 실행합니다.
+    ports: ["${BIND_ADDRESS:-127.0.0.1}:8099:8099"]
     environment:
       MODEL_SOURCE: ${MODEL_SOURCE:-mlflow}
       LOADING_MODE: eager
       AUTO_PREPARE: "1"
+      AUTO_FORECAST: ${AUTO_FORECAST:-1}
+      API_KEY: ${API_KEY:-}
     volumes:
       - ./models/solar-daily:/app/serving_app/models/solar-daily:ro
       - ../data/uploads:/app/data/uploads

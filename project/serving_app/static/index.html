@@ -110,6 +110,7 @@
     <section id="system" role="tabpanel" aria-labelledby="tab-system" hidden>
       <div class="page-heading"><div><span class="eyebrow">SYSTEM</span><h1>시스템과 학습 설정</h1><p>현재 서버가 사용 중인 설정을 확인합니다.</p></div><span class="pill neutral">조회 전용</span></div>
       <article class="card"><div class="section-head"><h2>실행 환경</h2><p>일별 입력, 모델 저장소, 성능 감지와 학습 설정</p></div><div class="stat-grid system-grid" id="system-stats"></div><div class="btn-row"><button class="btn secondary" id="refresh-system">새로고침</button></div></article>
+      <article class="card"><div class="section-head"><h2>API 키</h2><p>서버에 API_KEY를 설정한 경우 업로드·예측·시연 실행에 필요합니다. 이 탭을 닫으면 지워집니다.</p></div><div class="simulation-input"><label for="api-key">API 키</label><input id="api-key" type="password" autocomplete="off" aria-describedby="api-key-status"/><p id="api-key-status" class="inline-note" role="status"></p></div><div class="btn-row"><button class="btn primary" id="save-api-key">저장</button></div></article>
     </section>
     <footer><span>Solar AIOps · 제주 태양광 모델 운영</span><span>일별 총발전량 · MWh · 날짜/시각 KST</span></footer>
   </main>
