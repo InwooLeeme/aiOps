@@ -80,11 +80,24 @@ async function loadForecasts() {
     state.lastRun={kind:"observation",check:last.check,retraining:last.check.retraining,ts:last.completed_at};renderPipeline();renderGate(last.check.retraining);
   }
 }
+// 탭을 닫으면 지워지도록 sessionStorage에만 둔다.
+function apiKey() { try { return sessionStorage.getItem("solar-api-key") ?? ""; } catch { return ""; } }
+function saveApiKey() {
+  const input=$("api-key"), key=input.value.trim();
+  if(key && !/^[\x21-\x7e]+$/.test(key)){$("api-key-status").textContent="API 키는 공백 없는 영문·숫자·기호여야 합니다.";return;}
+  if(key)sessionStorage.setItem("solar-api-key",key);else sessionStorage.removeItem("solar-api-key");
+  input.value="";renderApiKey();
+}
+function renderApiKey() {
+  $("api-key-status").textContent=!state.settings?.api_key_required ? "이 서버는 API 키 없이 실행 중입니다." : apiKey() ? "이 탭에 저장한 키를 사용합니다." : "업로드·예측·시연을 실행하려면 키를 입력하세요.";
+}
 async function api(path, options={}) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), options.method === "POST" ? 180000 : 15000);
   try {
-    const response = await fetch(path, {...options, signal:controller.signal});
+    const key = apiKey();
+    const headers = {...options.headers, ...(key ? {"X-API-Key":key} : {})};
+    const response = await fetch(path, {...options, headers, signal:controller.signal});
     const raw = await response.text();
     let data;
     try { data = JSON.parse(raw); } catch { data = {detail:raw || "응답이 없습니다"}; }
@@ -130,7 +143,7 @@ function switchTab(tab, focus=false) {
   if (tab === "dashboard" || tab === "simulation") loadMetrics().catch((e) => displayError(e,"connection-error"));
 }
 async function loadSystem() {
-  const data = await api("/system/info"); state.settings = data;
+  const data = await api("/system/info"); state.settings = data;renderApiKey();
   $("model-source").textContent = data.model_source === "mlflow" ? "MLflow Registry" : "로컬 모델";
   $("sequence-length").textContent = data.seq_len;
   $("minimum-rows").textContent = data.seq_len;
@@ -138,7 +151,7 @@ async function loadSystem() {
     ["입력 관측 기간",`${data.seq_len}일`],["입력 피처",data.n_features],["예측 단위",data.unit],["예측 대상",`다음 ${data.horizon_days}일 총발전량`],["기준 모델 RMSE",energy(data.rmse_gate)],["성능 평가 기간",`${data.window_size}일`],
     ["성능 저하 임계값",thresholdText(data.drift_threshold,data.drift_metric)],["BASE EPOCHS",data.base_epochs],
     ["FINE-TUNE EPOCHS",data.fine_tune_epochs],["FINE-TUNE LR",data.fine_tune_lr],
-    ["MODEL_SOURCE",data.model_source],["LOADING_MODE",data.loading_mode]
+    ["매일 자동 예측",data.auto_forecast ? "사용" : "사용 안 함"],["MODEL_SOURCE",data.model_source],["LOADING_MODE",data.loading_mode]
   ].map(([label,value]) => stat(label,value)).join("");
 }
 async function loadDataset(fillExample=false) {
@@ -423,7 +436,7 @@ async function init() {
     state.window=button.dataset.window;document.querySelectorAll("[data-window]").forEach((b)=>{const selected=b.dataset.window===state.window;b.classList.toggle("selected",selected);b.setAttribute("aria-pressed",selected);});
     loadMetrics().catch((e)=>displayError(e,"connection-error"));
   }));
-  onClick("refresh-models",refreshDashboard);onClick("refresh-metrics",loadMetrics);onClick("refresh-datasets",()=>loadDataset());onClick("refresh-system",loadSystem);
+  onClick("refresh-models",refreshDashboard);onClick("refresh-metrics",loadMetrics);onClick("refresh-datasets",()=>loadDataset());onClick("refresh-system",loadSystem);onClick("save-api-key",saveApiKey);
   onClick("regenerate-example",()=>loadDataset(true));onClick("run-prediction",predict);onClick("upload-file",upload);
   onClick("send-normal",()=>sendSimulation("normal"));onClick("send-drift",()=>sendSimulation("drift"));
   const initialized=await Promise.allSettled([loadSystem(),loadDataset(true)]);

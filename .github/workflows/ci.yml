@@ -33,3 +33,26 @@ jobs:
       - run: uv run python -m unittest discover -s tests -v
       - run: node tests/dashboard_ui.cjs
       - run: node tests/prediction_ui.cjs
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      API_KEY: ci-only-key
+      COMPOSE_FILE: project/serving_app/docker-compose.yml
+    steps:
+      - uses: actions/checkout@v4
+      # 빌드 후 첫 모델 학습·등록이 끝나 /health가 응답할 때까지 기다린다.
+      - run: docker compose up --build --wait --wait-timeout 600
+      - name: 인증 없는 요청 거부 확인
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://localhost:8099/simulation/run)
+          test "$code" = 401
+      - name: 드리프트 시연 후 운영 모델 유지 확인
+        run: |
+          curl -sS --fail-with-body http://localhost:8099/simulation/run \
+            -H "X-API-Key: $API_KEY" -H 'Content-Type: application/json' \
+            -d '{"scenario":"drift"}' > result.json
+          jq -e '.retraining.status == "demo_verified" and .served_model_version == .base_model_version' result.json
+      - if: failure()
+        run: docker compose logs
