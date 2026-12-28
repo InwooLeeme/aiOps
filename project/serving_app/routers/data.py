@@ -8,6 +8,7 @@ from data.daily_features import (
     dataset_summary,
     decode_csv,
     load_rows,
+    parse_timestamp,
     validate_sequence,
 )
 from data.storage import SAMPLE_CSV, UPLOAD_DIR, latest_upload
@@ -29,6 +30,10 @@ async def upload(request: Request, file: UploadFile = File(...)):
         rows = decode_csv(raw)
         if len(rows) < SEQ_LEN + 1:
             raise ValueError(f"최소 {SEQ_LEN + 1}행이 필요합니다")
+        if parse_timestamp(rows[-1]["timestamp"]) > forecasts.now_kst():
+            raise ValueError(
+                f"아직 오지 않은 날짜({rows[-1]['timestamp'][:10]})가 포함되어 있습니다"
+            )
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     directory = Path(UPLOAD_DIR)
