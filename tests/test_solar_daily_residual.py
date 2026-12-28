@@ -17,7 +17,7 @@ from tensorflow import keras
 class DailyResidualTests(unittest.TestCase):
     def test_gate_targets_cannot_change_candidate_selection_or_weights(self):
         from serving_app import train_and_register as training
-        from test_day2 import constant_model, rows
+        from test_model_training import constant_model, rows
 
         source = rows("2024-01-01", 120)
         for i, row in enumerate(source):
