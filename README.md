@@ -14,7 +14,7 @@ uv run uvicorn serving_app.main:app --app-dir project --port 8077
 ```
 
 [대시보드](http://localhost:8077/)에서 한국동서발전 원본 CSV를 업로드합니다.
-UTF-8·UTF-8 BOM·CP949를 지원합니다. 기존 주가 CSV와 모델은 사용하지 않습니다.
+UTF-8·UTF-8 BOM·CP949를 지원합니다.
 모델이 없으면 화면과 데이터 조회는 가능하고 예측 API는 학습 안내와 503을 반환합니다.
 
 별도 터미널에서 **업로드한 실제 경로**를 지정해 학습합니다.
