@@ -19,7 +19,7 @@ dist/
 .idea/
 .vscode/
 
-# 실습 실행 결과
+# 실행 결과
 logs/*.log
 project/runtime/
 project/logs/*.log

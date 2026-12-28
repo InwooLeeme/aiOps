@@ -14,7 +14,7 @@ from serving_app.config import LOG_DIR
 from serving_app.request_metrics import record_prediction_request
 from serving_app.routers import dashboard, data, health, logs, predict
 
-# 태양광 운영 로그를 기존 주가 실험과 분리한다.
+# 태양광 운영 로그를 전용 파일에 남긴다.
 # (routers/logs.py가 같은 디렉토리를 읽기 전용으로 노출한다.) 여기서 이 로거 하나만
 # 직접 설정하므로, uvicorn 자체 로깅 설정과 충돌하지 않는다.
 _LOG_DIR = str(LOG_DIR)

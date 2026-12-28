@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 from serving_app import model_loader
 from serving_app.main import app
 from serving_app.routers import predict
-from test_day1 import csv_bytes
+from test_prediction_api import csv_bytes
 
 
 class PipelineTests(unittest.TestCase):
@@ -179,7 +179,7 @@ class PromotionTests(unittest.TestCase):
         import mlflow
         from mlflow.tracking import MlflowClient
         from serving_app.config import MODEL_NAME
-        from test_day2 import constant_model
+        from test_model_training import constant_model
 
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(
@@ -330,7 +330,7 @@ class PromotionTests(unittest.TestCase):
     def register(self, name, metadata):
         import mlflow
         from serving_app.train_and_register import save_bundle
-        from test_day2 import constant_model
+        from test_model_training import constant_model
 
         model = constant_model(0.75)
         with mlflow.start_run(
@@ -375,7 +375,7 @@ class PromotionTests(unittest.TestCase):
     def test_deferred_registration_never_promotes_until_activation(self):
         import numpy as np
         from serving_app.train_and_register import _log_and_register, passes_gate
-        from test_day2 import constant_model
+        from test_model_training import constant_model
 
         for error in (3.0, 1.0):
             scores = {
