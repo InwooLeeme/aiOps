@@ -8,7 +8,7 @@ const windowLabels = {"5m":"최근 5분","1h":"최근 1시간","6h":"최근 6시
 const state = {tab:"dashboard", window:"5m", settings:null, dataset:null, models:null, lastRun:null, busy:false, refreshing:false};
 const stages = [
   ["01","관측값 연결","저장된 예측과 비교"],["02","데이터 모니터링","예측 기록 누적"],
-  ["03","성능 저하 감지","RMSE vs 임계치"],["04","재학습 요청","감지 시 자동 실행"],
+  ["03","성능 저하 감지","최근 14일 오차 vs 기준"],["04","재학습 요청","감지 시 자동 실행"],
   ["05","모델 학습","후보 학습·검증"],["06","모델 등록","MLflow Registry"],["07","배포","Production 승격"]
 ];
 function pill(text, kind="neutral", dot=false) { return `<span class="pill ${kind}${dot ? " dot" : ""}">${escapeHtml(text)}</span>`; }
@@ -36,13 +36,14 @@ function renderDataContext(data) {
   $("data-context").textContent=text;
   $("prediction-context").textContent=text;
 }
+function thresholdText(value, metric) { return metric === "wape" ? `WAPE ${wapeText(value)}` : `RMSE ${energy(value)}`; }
 function renderGate(trained) {
   if(!trained){$("gate-comparison").innerHTML='<div class="gate-empty"><strong>모델 비교 대기</strong><span>재학습이 끝나면 동일 기간의 후보·기존 모델·기준 예측을 비교합니다.</span></div>';return;}
   const scores=trained.metrics?.validation;
   const registered=state.models?.versions?.find(v=>String(v.version)===String(trained.version));
   const period={validation_start:trained.validation_start ?? registered?.validation_start,validation_end:trained.validation_end ?? registered?.validation_end};
   const rows=[["후보 모델",scores?.model],["기존 운영 모델",scores?.incumbent],["전날 발전량 유지",scores?.persistence],["최근 7일 평균",scores?.weekly_mean]];
-  $("gate-comparison").innerHTML=`<div class="gate-heading"><div><h3>동일 기간 검증 비교</h3><p>${escapeHtml(validationPeriod(period))} · 낮을수록 좋음</p></div>${pill(trainingOutcome(trained),trained.promoted ? "ok" : "warn")}</div><div class="table-wrap"><table><thead><tr><th>비교 대상</th><th>RMSE · 승격 기준</th><th>WAPE · 보조 지표</th></tr></thead><tbody>${rows.map(([name,score])=>`<tr><td>${escapeHtml(name)}</td><td>${energy(score?.rmse)}</td><td>${wapeText(score?.wape_pct)}</td></tr>`).join("")}</tbody></table></div><p class="inline-note">후보 RMSE가 기존 모델과 두 기준 예측보다 모두 낮아야 검증을 통과합니다.${trained.reason ? ` ${escapeHtml(trained.reason)}` : ""}</p>`;
+  $("gate-comparison").innerHTML=`<div class="gate-heading"><div><h3>동일 기간 검증 비교</h3><p>${escapeHtml(validationPeriod(period))} · 낮을수록 좋음</p></div>${pill(trainingOutcome(trained),trained.promoted || trained.status === "demo_verified" ? "ok" : "warn")}</div><div class="table-wrap"><table><thead><tr><th>비교 대상</th><th>RMSE · 승격 기준</th><th>WAPE · 보조 지표</th></tr></thead><tbody>${rows.map(([name,score])=>`<tr><td>${escapeHtml(name)}</td><td>${energy(score?.rmse)}</td><td>${wapeText(score?.wape_pct)}</td></tr>`).join("")}</tbody></table></div><p class="inline-note">후보 RMSE가 기존 모델과 두 기준 예측보다 모두 낮아야 검증을 통과합니다.${trained.reason ? ` ${escapeHtml(trained.reason)}` : ""}</p>`;
 }
 function renderMonitoringSummary(check) {
   const label=check.status === "threshold_unavailable" ? "기준 확인 필요" : !check.count ? "관측 대기" : !check.ready ? "관측 누적 중" : check.status === "performance_degraded" ? "성능 저하" : "정상 범위";
@@ -135,7 +136,7 @@ async function loadSystem() {
   $("minimum-rows").textContent = data.seq_len;
   $("system-stats").innerHTML = [
     ["입력 관측 기간",`${data.seq_len}일`],["입력 피처",data.n_features],["예측 단위",data.unit],["예측 대상",`다음 ${data.horizon_days}일 총발전량`],["기준 모델 RMSE",energy(data.rmse_gate)],["성능 평가 기간",`${data.window_size}일`],
-    ["성능 저하 임계값",energy(data.rmse_threshold)],["BASE EPOCHS",data.base_epochs],
+    ["성능 저하 임계값",thresholdText(data.drift_threshold,data.drift_metric)],["BASE EPOCHS",data.base_epochs],
     ["FINE-TUNE EPOCHS",data.fine_tune_epochs],["FINE-TUNE LR",data.fine_tune_lr],
     ["MODEL_SOURCE",data.model_source],["LOADING_MODE",data.loading_mode]
   ].map(([label,value]) => stat(label,value)).join("");
@@ -214,7 +215,7 @@ async function loadEvents() {
   $("recent-events").innerHTML = events.length ? events.slice(0,6).map((e)=>`<div class="event ${e.level === "WARNING" ? "warn" : ""}"><span class="event-icon" aria-hidden="true">${e.level === "WARNING" ? "!" : "i"}</span><div><p>${escapeHtml(e.message)}</p><small>${escapeHtml(relativeTime(e.timestamp))}</small></div></div>`).join("") : '<p class="empty">아직 기록된 이벤트가 없습니다.<br>Simulation 탭에서 정상·드리프트 배치를 실행해보세요.</p>';
 }
 function trainingOutcome(trained) {
-  return ({promoted:"운영 모델 교체 완료",gate_rejected:"검증 게이트 미통과",activation_failed:"모델 활성화 실패",failed:"학습 실패",blocked:"재학습 조건 미충족"})[trained?.status] ?? "재학습 결과 확인 필요";
+  return ({promoted:"운영 모델 교체 완료",demo_verified:"시연 후보 검증 통과",gate_rejected:"검증 게이트 미통과",activation_failed:"모델 활성화 실패",failed:"학습 실패",blocked:"재학습 조건 미충족"})[trained?.status] ?? "재학습 결과 확인 필요";
 }
 function renderPipeline() {
   let statuses = stages.map(()=>["idle","대기 중"]);
@@ -224,11 +225,12 @@ function renderPipeline() {
     statuses = [["ok","완료"],["ok","완료"],[check.ready ? (drift ? "warn" : "ok") : "idle",check.ready ? (drift ? "감지됨" : "정상") : "판정 대기"],["idle","별도 실행"],["idle","대기 중"],["idle","대기 중"],["idle","대기 중"]];
     const trained=state.lastRun.retraining ?? check.retraining;
     if (trained) {
-      const trainedOk=["promoted","gate_rejected","activation_failed"].includes(trained.status);
+      const trainedOk=["promoted","demo_verified","gate_rejected","activation_failed"].includes(trained.status);
       statuses[3]=["ok","요청 완료"];
       statuses[4]=[trainedOk ? "ok" : "warn",trainedOk ? "학습 완료" : trainingOutcome(trained)];
-      statuses[5]=[trained.promoted ? "ok" : "warn",trained.promoted ? "등록 완료" : trainingOutcome(trained)];
-      statuses[6]=[trained.promoted ? "ok" : "idle",trained.promoted ? "운영 모델 교체 완료" : "기존 버전 유지"];
+      const demoVerified=trained.status === "demo_verified";
+      statuses[5]=[trained.promoted || demoVerified ? "ok" : "warn",trained.promoted ? "등록 완료" : demoVerified ? "시연용 등록 완료" : trainingOutcome(trained)];
+      statuses[6]=[trained.promoted ? "ok" : "idle",trained.promoted ? "운영 모델 교체 완료" : demoVerified ? "시연 · 운영 모델 유지" : "기존 버전 유지"];
     } else if(check.ready) statuses[3]=["idle",drift ? "미실행" : "불필요"];
     if(check.evaluation_only) {
       statuses[3]=["idle","재평가 · 미실행"];
@@ -364,12 +366,13 @@ function renderSimulation(data) {
   let text="정상 · 자동 재학습 불필요", level="ok";
   if(check.evaluation_only){text=`재평가 완료 · ${check.status === "performance_degraded" ? "성능 저하 감지" : "정상 범위"} · 감시 기록 반영 및 재학습·모델 교체 미실행`;level=check.status === "performance_degraded" ? "warn" : "neutral";}
   else if(trained?.promoted){text=`자동 재학습 완료 → 운영 v${data.served_model_version} 승격·서빙 교체 완료`;}
+  else if(trained?.status === "demo_verified"){text=`자동 재학습·검증 통과 → 시연 모델 v${data.demo_model_version} 등록 · 운영 v${data.served_model_version} 유지`;}
   else if(trained){text=`${trainingOutcome(trained)} · 기존 운영 모델 유지${trained.reason ? ': '+trained.reason : ''}`;level="warn";}
 
   $("simulation-status").innerHTML=pill(`[시뮬레이션] ${text}`,level,true)+`<p class="inline-note">최근 실행 구간: ${escapeHtml(dataTime(data.start_timestamp))} ~ ${escapeHtml(dataTime(data.cutoff_timestamp))} · 선택 중인 날짜와 다를 수 있습니다.</p>`;
   $("simulation-summary").innerHTML=[
     ["변형 전 기준 모델",`운영 v${data.base_model_version}`],
-    ["배치 RMSE",energy(check.rmse)],["배치 WAPE",wapeText(check.wape_pct)],["감지 임계값",energy(check.threshold)],
+    ["배치 RMSE",energy(check.rmse)],["배치 WAPE",wapeText(check.wape_pct)],["감지 임계값",thresholdText(check.threshold,check.metric)],
     ...(trained ? [["재학습 검증 RMSE",energy(trained.rmse)],["재학습 검증 WAPE",wapeText(trained.metrics?.validation?.model?.wape_pct)]] : []),["실행 후 서빙 모델",`${data.model_name} v${data.served_model_version}`],
     ["데이터",data.scenario === "drift" ? "출력 제한 합성 데이터" : "원본 관측값"]
   ].map(([label,value])=>stat(label,value)).join("");

@@ -35,7 +35,7 @@ class DailyMigrationTests(unittest.TestCase):
         daily = self.daily()
         root = Path(__file__).resolve().parents[1] / "project/data"
         saved = daily.load_rows(root / "aggregated/jeju_solar_daily_2019_2024.csv")
-        source = daily.load_rows(root / "uploads/solar_jeju_2019_2024.csv")
+        source = daily.load_rows(root / "sample_jeju_solar.csv")
         self.assertEqual(len(saved), 2192)
         self.assertEqual(saved, source)
         self.assertEqual(sum(daily.complete_point(r) for r in saved), 2098)

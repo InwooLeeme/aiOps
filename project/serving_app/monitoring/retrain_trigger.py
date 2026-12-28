@@ -6,6 +6,7 @@ from datetime import timedelta
 
 from data.daily_features import parse_timestamp, sample_windows
 
+from serving_app.config import DEMO_MODEL_NAME, MODEL_NAME
 from serving_app.monitoring.drift_detector import assess_drift
 
 logger = logging.getLogger("solar_aiops")
@@ -15,18 +16,25 @@ def check_and_trigger(
     records: list[dict],
     threshold: float | None = None,
     *,
+    metric="rmse",
     rows=None,
     incumbent=None,
     metadata_extra=None,
+    demo=False,
 ) -> dict:
-    result = assess_drift(records, threshold)
+    """demo=True이면 재학습·검증까지만 하고 운영 모델은 교체하지 않는다."""
+    result = assess_drift(records, threshold, metric)
     result["retraining"] = None
     if result["status"] != "performance_degraded":
         return result
     logger.warning(
-        "[WARN] 태양광 예측 성능 저하: RMSE=%.3f MWh, 기준=%.3f MWh",
+        "[WARN] 태양광 예측 성능 저하%s: RMSE=%.3f MWh, WAPE=%s, 기준=%s %.3f%s",
+        " (시연)" if demo else "",
         result["rmse"],
+        "계산 불가" if result["wape_pct"] is None else f"{result['wape_pct']:.1f}%",
+        metric.upper(),
         threshold,
+        "%" if metric == "wape" else " MWh",
     )
     if os.getenv("MODEL_SOURCE", "local").lower() != "mlflow":
         result["retraining"] = {
@@ -41,13 +49,22 @@ def check_and_trigger(
     else:
         cutoff = max(r["timestamp"] for r in records)
         result["retraining"] = retrain_at(
-            rows, cutoff, incumbent=incumbent, metadata_extra=metadata_extra
+            rows,
+            cutoff,
+            incumbent=incumbent,
+            metadata_extra=metadata_extra,
+            demo=demo,
         )
     return result
 
 
 def retrain_at(
-    rows: list[dict], cutoff: str, *, incumbent=None, metadata_extra=None
+    rows: list[dict],
+    cutoff: str,
+    *,
+    incumbent=None,
+    metadata_extra=None,
+    demo=False,
 ) -> dict:
     from serving_app import model_loader
     from serving_app.train_and_register import fine_tune
@@ -64,7 +81,11 @@ def retrain_at(
     logger.info("[INFO] 자동 재학습 시작: 관측 종료=%s, 최근 365일", cutoff)
     try:
         result = fine_tune(
-            history, incumbent=incumbent, promote=False, metadata_extra=metadata_extra
+            history,
+            incumbent=incumbent,
+            model_name=DEMO_MODEL_NAME if demo else MODEL_NAME,
+            promote=False,
+            metadata_extra=metadata_extra,
         )
     except ValueError as exc:
         logger.warning("재학습 차단: %s", exc)
@@ -79,6 +100,19 @@ def retrain_at(
     try:
         # 결측된 target 기상값 대신 마지막 유효 평가 입력으로 로딩·추론 검증.
         window, _ = list(sample_windows(history))[-1]
+        if demo:
+            model_loader.verify_demo_candidate(result["version"], incumbent, window)
+            logger.info(
+                "[OK] 시연 후보 검증 통과: 시연 v%s, 운영 모델은 교체하지 않음",
+                result["version"],
+            )
+            return {
+                **result,
+                "status": "demo_verified",
+                "promoted": False,
+                "demo_model_name": DEMO_MODEL_NAME,
+                "demo_model_version": result["version"],
+            }
         loaded = model_loader.promote_candidate(result["version"], incumbent, window)
     except Exception as exc:
         logger.exception("후보 활성화 실패: 기존 서빙 모델 유지")

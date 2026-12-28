@@ -9,7 +9,7 @@ from threading import RLock
 
 from data.daily_features import FEATURE_COLUMNS, SEQ_LEN, SolarScaler
 
-from serving_app.config import MODEL_DIR, MODEL_NAME
+from serving_app.config import DEMO_MODEL_NAME, MODEL_DIR, MODEL_NAME
 
 LOCAL_BUNDLE_DIR = MODEL_DIR / "solar-daily"
 _model_cache = None
@@ -122,12 +122,9 @@ def _load_from_mlflow(model_name=MODEL_NAME, *, version=None) -> LoadedModel:
     )
 
 
-def promote_candidate(version, incumbent, sequence) -> LoadedModel:
-    """후보 번들 로딩·실제 추론을 완료한 뒤 Production과 캐시를 교체한다."""
-    from mlflow.tracking import MlflowClient
-
-    global _model_cache
-    replacement = _load_from_mlflow(version=str(version))
+def _load_verified_candidate(model_name, version, incumbent, sequence) -> LoadedModel:
+    """후보 번들의 게이트·기준 모델·실제 추론을 확인한다. 상태는 바꾸지 않는다."""
+    replacement = _load_from_mlflow(model_name, version=str(version))
     if not replacement.metadata.get("gate_passed"):
         raise ValueError("검증 게이트를 통과한 후보만 승격할 수 있습니다")
     if str(replacement.metadata.get("parent_version")) != str(
@@ -137,6 +134,22 @@ def promote_candidate(version, incumbent, sequence) -> LoadedModel:
     value = replacement.predict_one(sequence)
     if not math.isfinite(value):
         raise ValueError("후보 모델이 유한한 발전량을 반환하지 않았습니다")
+    return replacement
+
+
+def verify_demo_candidate(version, incumbent, sequence) -> LoadedModel:
+    """시연 후보가 로딩·추론되는지만 확인하고 Production과 캐시는 그대로 둔다."""
+    return _load_verified_candidate(DEMO_MODEL_NAME, version, incumbent, sequence)
+
+
+def promote_candidate(version, incumbent, sequence) -> LoadedModel:
+    """후보 번들 로딩·실제 추론을 완료한 뒤 Production과 캐시를 교체한다."""
+    from mlflow.tracking import MlflowClient
+
+    global _model_cache
+    replacement = _load_verified_candidate(MODEL_NAME, version, incumbent, sequence)
+    if replacement.metadata.get("simulation"):
+        raise ValueError("시연 데이터로 학습한 후보는 운영 모델로 승격할 수 없습니다")
     with _cache_lock:
         if _model_cache is not incumbent:
             raise ValueError("재학습 중 서빙 모델이 변경되었습니다")

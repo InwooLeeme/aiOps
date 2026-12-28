@@ -43,6 +43,11 @@ class DailyResidualTests(unittest.TestCase):
             for row in changed[-14:]:
                 row["generation_mwh"] += 100
             altered, other_weights = training.fine_tune(changed, incumbent=incumbent)
+            # 기준이 없는 기존 모델이면 새로 정하고, 있으면 그대로 이어받는다.
+            self.assertGreater(original["drift_threshold_wape_pct"], 0)
+            incumbent.metadata["drift_threshold_wape_pct"] = 56.0
+            inherited, _ = training.fine_tune(source, incumbent=incumbent)
+            self.assertEqual(inherited["drift_threshold_wape_pct"], 56.0)
         self.assertEqual(
             original["selection_candidates"], altered["selection_candidates"]
         )
