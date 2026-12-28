@@ -18,7 +18,11 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from serving_app import forecasts, model_loader
 from serving_app.config import MODEL_NAME, RUNTIME_DIR
 from serving_app.evaluation import wape_pct
-from serving_app.monitoring.drift_detector import WINDOW_SIZE, assess_drift
+from serving_app.monitoring.drift_detector import (
+    WINDOW_SIZE,
+    assess_drift,
+    drift_rule,
+)
 from serving_app.monitoring.retrain_trigger import check_and_trigger
 from serving_app.schemas import (
     BatchTestResponse,
@@ -109,8 +113,10 @@ def evaluate_batch(
     *,
     strict=False,
     metadata_extra=None,
+    demo=False,
 ):
     """호출자가 공용 잠금을 보유한 상태에서 평가·누적·재학습한다."""
+    rule = drift_rule(model.metadata)
     evaluated_until = max(
         model.metadata.get("validation_end") or "",
         model.metadata.get("training_end") or "",
@@ -153,12 +159,11 @@ def evaluate_batch(
     if strict and (
         len(records) != WINDOW_SIZE
         or records[0]["timestamp"] != start_timestamp
-        or not assess_drift(records, model.metadata.get("drift_threshold_mwh"))["ready"]
+        or not assess_drift(records, **rule)["ready"]
     ):
         raise HTTPException(
             422, "시뮬레이션에는 결측 없는 연속 14일 평가 구간이 필요합니다"
         )
-    threshold = model.metadata.get("drift_threshold_mwh")
     if previous and records[-1]["timestamp"] <= previous["cutoff"]:
         # 선택한 구간만 다시 평가하며 감시 상태·누적 로그·재학습은 건드리지 않는다.
         return BatchTestResponse(
@@ -166,7 +171,7 @@ def evaluate_batch(
             predictions=[r["predicted"] for r in records],
             records=records,
             drift_check={
-                **assess_drift(records, threshold),
+                **assess_drift(records, **rule),
                 "evaluation_only": True,
                 "new_count": 0,
                 "model_version": identity,
@@ -207,10 +212,11 @@ def evaluate_batch(
         )
         check = check_and_trigger(
             accumulated,
-            threshold,
+            **rule,
             rows=rows,
             incumbent=model,
             metadata_extra=metadata_extra,
+            demo=demo,
         )
         trained = check.get("retraining")
         _last_replay.update(
@@ -222,7 +228,7 @@ def evaluate_batch(
             # 새 모델의 임계값으로 이전 모델의 오차를 평가하지 않는다.
             recent_predictions.clear()
     else:
-        check = {**_last_replay.get("check", assess_drift(accumulated, threshold))}
+        check = {**_last_replay.get("check", assess_drift(accumulated, **rule))}
     _batch_contexts[context_key] = {**_last_replay, "records": accumulated}
     check = {
         **check,

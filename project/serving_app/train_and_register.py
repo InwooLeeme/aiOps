@@ -31,6 +31,10 @@ from serving_app.config import (
     SEED,
 )
 from serving_app.evaluation import wape_pct
+from serving_app.monitoring.drift_detector import (
+    THRESHOLD_PERCENTILE,
+    calibrate_wape_threshold,
+)
 
 
 def evaluate_predictions(y_true, y_pred, timestamps) -> dict:
@@ -164,6 +168,21 @@ def _evaluate(model, partition, scaler):
     return result
 
 
+def _wape_threshold(model, scaler, *partitions):
+    """가중치 학습에 쓰지 않은 구간들을 이어 14일 WAPE 감지 기준을 정한다."""
+    records = [
+        {"timestamp": timestamp, "actual": float(actual), "predicted": predicted}
+        for partition in partitions
+        for timestamp, actual, predicted in zip(
+            partition["timestamps"],
+            partition["y"],
+            _predictions(model, partition, scaler),
+            strict=True,
+        )
+    ]
+    return calibrate_wape_threshold(records)
+
+
 def _fit(model, scaler, train, validation, epochs):
     from tensorflow import keras
 
@@ -190,7 +209,7 @@ def _fit(model, scaler, train, validation, epochs):
     )
 
 
-def _metadata(train, validation, metrics, epochs, mode):
+def _metadata(train, validation, metrics, epochs, mode, wape_threshold):
     return {
         "training_end": train["timestamps"][-1],
         "training_start": train["timestamps"][0],
@@ -198,12 +217,16 @@ def _metadata(train, validation, metrics, epochs, mode):
         "validation_end": validation["timestamps"][-1],
         "error_threshold_mwh": max(1e-6, 1.5 * metrics["validation"]["model"]["rmse"]),
         "drift_threshold_mwh": max(1e-6, 1.5 * metrics["validation"]["model"]["rmse"]),
+        "drift_threshold_wape_pct": wape_threshold,
         "validation_metrics": metrics["validation"]["model"],
         "gate_baseline_rmse": min(
             metrics["validation"][name]["rmse"]
             for name in ("persistence", "weekly_mean")
         ),
-        "threshold_rule": "1.5 * validation RMSE; minimum 1e-6 MWh",
+        "threshold_rule": (
+            f"p{THRESHOLD_PERCENTILE} of rolling 14-day WAPE on held-out periods; "
+            "fine-tuned models inherit it; falls back to 1.5 * validation RMSE"
+        ),
         "feature_columns": FEATURE_COLUMNS,
         "seq_len": SEQ_LEN,
         "unit": "MWh",
@@ -295,7 +318,12 @@ def _train(rows, epochs):
         "test": _evaluate(model, prepared["test"], prepared["scaler"]),
     }
     metadata = _metadata(
-        prepared["train"], prepared["validation"], metrics, epochs, "scratch"
+        prepared["train"],
+        prepared["validation"],
+        metrics,
+        epochs,
+        "scratch",
+        _wape_threshold(model, prepared["scaler"], selection, prepared["validation"]),
     )
     metadata.update(
         selected_candidate=selected,
@@ -379,6 +407,10 @@ def _log_and_register(
                         mlflow.log_metric(f"{split}_{method}_{metric}", value)
         mlflow.log_metric("rmse", metadata["metrics"]["validation"]["model"]["rmse"])
         mlflow.log_metric("error_threshold_mwh", metadata["error_threshold_mwh"])
+        if metadata.get("drift_threshold_wape_pct") is not None:
+            mlflow.log_metric(
+                "drift_threshold_wape_pct", metadata["drift_threshold_wape_pct"]
+            )
         mlflow.tensorflow.log_model(
             model,
             name="model",
@@ -511,7 +543,18 @@ def fine_tune(
         {k: scores[k]["rmse"] for k in ("persistence", "weekly_mean")},
         scores["incumbent"]["rmse"],
     )
-    metadata = _metadata(train, validation, {"validation": scores}, epochs, "fine-tune")
+    # 42일로 다시 정하면 한 계절에 치우치므로 1년치로 정한 기준을 이어받는다.
+    wape_threshold = incumbent.metadata.get("drift_threshold_wape_pct")
+    if wape_threshold is None:
+        wape_threshold = _wape_threshold(model, incumbent.scaler, selection, validation)
+    metadata = _metadata(
+        train,
+        validation,
+        {"validation": scores},
+        epochs,
+        "fine-tune",
+        wape_threshold,
+    )
     metadata.update(
         scaler_fit_end=incumbent.metadata.get("scaler_fit_end"),
         architecture=model.name,

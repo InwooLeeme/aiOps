@@ -61,7 +61,7 @@
         <div class="section-head-row"><div class="section-head"><span class="eyebrow">BATCH WAPE</span><h2>배치별 WAPE 추이</h2><p id="wape-history-context">시연 배치 기록을 불러오는 중입니다.</p></div><span class="pill neutral">낮을수록 좋음</span></div>
         <div class="error-legend"><span class="wape-normal">● 정상 배치</span><span class="wape-drift">● 드리프트 배치</span><span>◇ 재평가</span><span>○ 구분 미기록</span></div>
         <div id="wape-history-chart" class="batch-error-chart"><p class="empty">WAPE 기록을 불러오는 중입니다.</p></div>
-        <p class="inline-note">평가 기간순으로 정상·드리프트 추이를 연결합니다. 모델 버전이 바뀌거나 계산 불가 값이 있으면 선을 끊습니다. 점에 마우스를 올리거나 키보드로 선택하면 기간·모델·WAPE를 확인할 수 있습니다. 감지 기준은 RMSE이므로 WAPE 임계선은 표시하지 않습니다.</p>
+        <p class="inline-note">평가 기간순으로 정상·드리프트 추이를 연결합니다. 모델 버전이 바뀌거나 계산 불가 값이 있으면 선을 끊습니다. 점에 마우스를 올리거나 키보드로 선택하면 기간·모델·WAPE를 확인할 수 있습니다. 감지 기준은 모델마다 다를 수 있어 임계선은 표시하지 않습니다.</p>
         <details><summary>배치별 수치 보기</summary><div class="table-wrap"><table><thead><tr><th>평가 기간 (KST)</th><th>배치</th><th>평가 모델</th><th>WAPE</th><th>실행 구분</th></tr></thead><tbody id="wape-history-rows"></tbody></table></div></details>
       </article>
       <div class="dashboard-grid">
@@ -73,11 +73,11 @@
         </article>
         <article class="card alerts-card"><div class="section-head"><h2>최근 운영 이벤트</h2><p>감지·재학습·모델 교체 기록</p></div><div id="recent-events" aria-live="polite"><p class="empty">기록된 이벤트가 없습니다.</p></div></article>
       </div>
-      <article class="card metric-guide"><details><summary>지표 읽는 법 <span class="summary-hint">MWh · RMSE · WAPE</span></summary><div class="guide-grid"><div><h3>MWh · 발전량</h3><p>하루 동안 생산한 전기의 양입니다. 1 MWh는 1,000 kWh입니다.</p></div><div><h3>RMSE · 예측 오차</h3><p>큰 오차에 더 큰 비중을 둡니다. 단위는 MWh이며 낮을수록 좋습니다. 모델 교체의 판단 기준입니다.</p></div><div><h3>WAPE · 오차 비율</h3><p>절대 오차 합을 실제 발전량 합으로 나눈 백분율입니다. 낮을수록 좋고, 실제 합계가 0이면 계산할 수 없습니다.</p></div></div></details></article>
+      <article class="card metric-guide"><details><summary>지표 읽는 법 <span class="summary-hint">MWh · RMSE · WAPE</span></summary><div class="guide-grid"><div><h3>MWh · 발전량</h3><p>하루 동안 생산한 전기의 양입니다. 1 MWh는 1,000 kWh입니다.</p></div><div><h3>RMSE · 예측 오차</h3><p>큰 오차에 더 큰 비중을 둡니다. 단위는 MWh이며 낮을수록 좋습니다. 모델 교체의 판단 기준입니다.</p></div><div><h3>WAPE · 오차 비율</h3><p>절대 오차 합을 실제 발전량 합으로 나눈 백분율입니다. 낮을수록 좋고, 실제 합계가 0이면 계산할 수 없습니다. 성능 저하 감지의 판단 기준입니다.</p></div></div></details></article>
     </section>
     <section id="simulation" role="tabpanel" aria-labelledby="tab-simulation" hidden>
-      <div class="page-heading"><div><span class="eyebrow">SIMULATION</span><h1>성능 저하와 자동 재학습 시연</h1><p>14일 배치 평가로 감지부터 검증, 모델 교체까지 확인합니다.</p></div><span class="pill warn">합성 데이터 시연</span></div>
-      <div class="context-strip"><span class="context-label">운영 모델에 반영</span><span>검증 통과 시 실제 서빙 모델이 교체됩니다. 통과하지 못하면 기존 모델을 유지합니다.</span></div>
+      <div class="page-heading"><div><span class="eyebrow">SIMULATION</span><h1>성능 저하와 자동 재학습 시연</h1><p>14일 배치 평가로 감지부터 재학습, 검증까지 확인합니다.</p></div><span class="pill warn">합성 데이터 시연</span></div>
+      <div class="context-strip"><span class="context-label">운영 모델과 분리</span><span>검증을 통과한 후보는 시연용 모델로만 등록합니다. 실제 서빙 모델은 바뀌지 않습니다.</span></div>
       <article class="card simulation-card">
         <div class="section-head"><span class="eyebrow">01 / BATCH EVALUATION</span><h2>시연 배치 실행</h2><p>시작 날짜부터 연속 14일을 평가합니다. 원본 CSV는 보존됩니다.</p></div>
         <div class="simulation-workspace"><div class="simulation-input"><label for="simulation-start">평가 시작 날짜 (KST)</label><input id="simulation-start" type="date" aria-describedby="simulation-boundary"/><p id="simulation-boundary" class="inline-note">모델의 학습·검증 종료일을 확인하는 중입니다.</p><p class="inline-note">평가 14일과 그 이전 입력 14일에 결측이 없는 구간을 선택하세요.</p></div>

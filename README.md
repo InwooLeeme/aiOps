@@ -36,7 +36,7 @@ docker compose -f project/serving_app/docker-compose.yml up --build -d
 ```
 
 빈 환경에서는 최초 학습·검증에 시간이 필요합니다. 이미 일별 JejuSolarDailyPredictor Production 모델이 있으면
-재사용합니다. 대시보드의 정상/드리프트 버튼은 검증 통과 시 실제 운영 모델을 교체합니다.
+재사용합니다. 대시보드의 정상/드리프트 버튼은 시연용이며 운영 모델을 교체하지 않습니다.
 
 ## 검증
 
