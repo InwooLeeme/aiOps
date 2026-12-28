@@ -19,7 +19,7 @@ from serving_app import model_loader
 from serving_app.main import app
 from serving_app.monitoring.simulation import inject_curtailment
 from serving_app.routers import predict
-from test_day1 import csv_bytes
+from test_prediction_api import csv_bytes
 
 
 class SimulationTests(unittest.TestCase):

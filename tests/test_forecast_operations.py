@@ -12,7 +12,7 @@ from data.daily_features import SolarScaler
 from fastapi.testclient import TestClient
 from serving_app import model_loader
 from serving_app.main import app
-from test_day1 import MeanGenerationModel, csv_bytes
+from test_prediction_api import MeanGenerationModel, csv_bytes
 
 
 class ForecastOperationsTests(unittest.TestCase):

@@ -73,7 +73,7 @@ class SeasonalTests(unittest.TestCase):
         from unittest.mock import patch
 
         from data.daily_features import SolarScaler
-        from test_day2 import constant_model, rows
+        from test_model_training import constant_model, rows
 
         source = rows("2024-01-01", 120)
         incumbent = SimpleNamespace(
@@ -108,7 +108,7 @@ class SeasonalTests(unittest.TestCase):
         from unittest.mock import patch
 
         from data.daily_features import SolarScaler
-        from test_day2 import constant_model, rows
+        from test_model_training import constant_model, rows
 
         source = rows("2024-01-01", 120)
         incumbent = SimpleNamespace(
