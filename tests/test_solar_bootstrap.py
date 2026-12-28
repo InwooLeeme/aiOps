@@ -18,8 +18,8 @@ from serving_app import model_loader
 from serving_app import train_and_register as training
 from serving_app.config import MODEL_NAME
 from serving_app.main import app
-from test_day1 import csv_bytes
-from test_day2 import constant_model
+from test_model_training import constant_model
+from test_prediction_api import csv_bytes
 
 
 class DataFallbackTests(unittest.TestCase):

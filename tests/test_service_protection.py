@@ -16,7 +16,7 @@ from data import daily_features as daily
 from fastapi.testclient import TestClient
 from serving_app import forecasts, model_loader, scheduler
 from serving_app.main import app
-from test_day1 import csv_bytes
+from test_prediction_api import csv_bytes
 from test_solar_data import hourly_rows
 
 

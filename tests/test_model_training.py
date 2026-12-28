@@ -57,7 +57,7 @@ def constant_model(value=0.5):
     )
 
 
-class Day2Tests(unittest.TestCase):
+class ModelTrainingTests(unittest.TestCase):
     def test_untrained_residual_model_preserves_last_generation_through_save_load(self):
         keras.utils.set_random_seed(42)
         model = build_model()

@@ -28,7 +28,7 @@ def csv_bytes(rows):
     return stream.getvalue().encode("cp949")
 
 
-class Day1Tests(unittest.TestCase):
+class PredictionApiTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
