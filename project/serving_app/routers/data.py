@@ -3,6 +3,7 @@
 import uuid
 from pathlib import Path
 
+from data import weather
 from data.daily_features import (
     SEQ_LEN,
     dataset_summary,
@@ -76,8 +77,12 @@ def preview():
             window = validate_sequence(rows[end - SEQ_LEN : end])
         except ValueError:
             continue
-        example = {"sequence": window}
-        break
+        forecast = weather.lookup(weather.next_day(window[-1]["timestamp"]))
+        if forecast:
+            # 예보 모델로 바로 실행할 수 있도록 예보가 있는 최근 구간을 우선한다.
+            example = {"sequence": window, "target_forecast": forecast}
+            break
+        example = example or {"sequence": window}
     return {
         "filename": path.name,
         "source": "sample" if path.resolve() == SAMPLE_CSV.resolve() else "upload",

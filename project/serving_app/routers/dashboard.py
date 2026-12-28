@@ -49,7 +49,9 @@ def system_info():
     rule = drift_rule(metadata)
     return {
         "seq_len": SEQ_LEN,
-        "n_features": len(FEATURE_COLUMNS),
+        "n_features": len(metadata.get("feature_columns") or FEATURE_COLUMNS),
+        "uses_forecast": "forecast_radiation"
+        in (metadata.get("feature_columns") or []),
         "unit": "MWh",
         "horizon_days": 1,
         "granularity": "daily",
