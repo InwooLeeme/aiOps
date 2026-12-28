@@ -39,6 +39,31 @@ def parse_timestamp(value) -> datetime:
     return t
 
 
+# 제주 전체 태양광 설비(수백 MW)를 크게 넘는 값은 단위 오류나 잘못된 파일로 본다.
+MAX_CAPACITY_MW = 10_000
+
+
+def validate_limits(rows: list[dict]) -> list[dict]:
+    """설비용량으로 하루에 낼 수 없는 발전량을 거부한다."""
+    capacities = [r["capacity_mw"] for r in rows if r["capacity_mw"] is not None]
+    largest = max(capacities, default=MAX_CAPACITY_MW)
+    for row in rows:
+        capacity = row["capacity_mw"]
+        if capacity is not None and capacity > MAX_CAPACITY_MW:
+            raise ValueError(
+                f"{row['timestamp'][:10]} 설비용량이 {MAX_CAPACITY_MW:,}MW를 넘습니다"
+            )
+        # 설비용량이 결측인 날은 같은 자료의 최대 설비용량을 상한으로 쓴다.
+        limit = (largest if capacity is None else capacity) * 24
+        generation = row["generation_mwh"]
+        if generation is not None and generation > limit:
+            raise ValueError(
+                f"{row['timestamp'][:10]} 발전량이 하루 최대치"
+                f"(설비용량 × 24시간 = {limit:,.1f}MWh)를 넘습니다"
+            )
+    return rows
+
+
 def validate_rows(rows: list[dict]) -> list[dict]:
     if not rows:
         raise ValueError("CSV에 데이터가 없습니다")
@@ -72,7 +97,7 @@ def validate_rows(rows: list[dict]) -> list[dict]:
         except (ValueError, KeyError, TypeError) as exc:
             raise ValueError(f"{i}행 데이터 오류: {exc}") from exc
         result.append(row)
-    return sorted(result, key=lambda r: r["timestamp"])
+    return validate_limits(sorted(result, key=lambda r: r["timestamp"]))
 
 
 DAILY_COLUMN_MAP = {
@@ -124,7 +149,7 @@ def aggregate_hourly(rows):
             )
         result.append(point)
         start += timedelta(days=1)
-    return result
+    return validate_limits(result)
 
 
 def decode_csv(raw: bytes) -> list[dict]:

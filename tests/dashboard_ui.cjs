@@ -145,3 +145,14 @@ const markers=[...wapeChart.matchAll(/<circle class="wape-mark" cx="([^"]+)"/g)]
 assert.equal(markers.length,7);
 assert.equal(markers[0][1],markers[1][1],'Normal and drift from the same period share the x position');
 console.log('WAPE line grouping and deduplication checks passed');
+
+// 저장한 API 키만 요청 헤더에 넣고, 기존 헤더는 유지한다.
+(async()=>{
+  const ctx=vm.createContext({console,Date,Intl,Number,JSON,AbortController,setTimeout,clearTimeout,document:context.document,store:{},sent:[]});
+  vm.runInContext('sessionStorage={getItem:k=>store[k]??null};fetch=async(p,o)=>{sent.push(o.headers);return {ok:true,text:async()=>"{}"};}',ctx);
+  vm.runInContext(source.slice(0,source.lastIndexOf('init().catch')),ctx);
+  await vm.runInContext('api("/a",{headers:{A:"1"}})',ctx);
+  await vm.runInContext('store["solar-api-key"]="k";api("/b",{headers:{A:"1"}})',ctx);
+  assert.equal(JSON.stringify(ctx.sent),JSON.stringify([{A:'1'},{A:'1','X-API-Key':'k'}]));
+  console.log('API key header checks passed');
+})().catch(e=>{console.error(e);process.exitCode=1;});

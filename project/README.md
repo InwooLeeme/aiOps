@@ -23,7 +23,12 @@
   이 수집 유예 시간에는 이미 대상 날짜가 시작되었으므로 엄밀한 하루 전 예보는 아닙니다.
   이후 발행분은 점검용으로 분류합니다. 실제 수집 지연·시간 구간 라벨은 운영 연동 시 확인해야 합니다.
 
-현재는 CSV 업로드 방식이며 실시간 수집기와 주기적 예측 스케줄러는 없습니다.
+업로드한 CSV에 아직 오지 않은 날짜, `설비용량 × 24시간`을 넘는 발전량, 10,000MW를 넘는
+설비용량이 있으면 422로 거부합니다. `/predict` 입력에도 같은 발전량·설비용량 한계를 적용합니다.
+
+현재는 CSV 업로드 방식이며 실시간 수집기는 없습니다. `AUTO_FORECAST=1`이면 매일 KST 0시대에
+5분마다 확인하여, 전날까지 완전한 14일 관측이 올라와 있을 때 그날의 예측을 한 번 발행합니다.
+전날 관측이 01시 전에 업로드되지 않으면 그날은 발행하지 않습니다. Docker에서는 기본으로 켜져 있습니다.
 과거 CSV로 실행하면 과거 날짜 점검으로 표시하며 운영 성능에 포함하지 않습니다.
 
 ## 설치와 학습
@@ -140,6 +145,19 @@ uv run python project/scripts/simulate_drift.py --target container --scenario bo
 CLI는 `--target local|container|both`, `--scenario normal|drift|both`, `--start YYYY-MM-DD`를 지원합니다.
 같은 원본 해시인 경우에만 데이터가 같은 비교로 표시합니다.
 
+## API 키
+
+`API_KEY`를 설정하면 업로드·예측·시연 등 상태를 바꾸는 모든 요청과 `/logs` 조회에
+`X-API-Key` 헤더가 필요합니다. 대시보드에서는 System 탭에 키를 입력합니다. 나머지 조회 화면은 공개됩니다.
+설정하지 않으면 인증 없이 실행되므로 내 컴퓨터에서만 사용하세요.
+
+```bash
+API_KEY=원하는-키 uv run uvicorn serving_app.main:app --app-dir project --port 8077
+```
+
+시연 CLI도 같은 `API_KEY` 환경 변수를 읽습니다. 키는 암호화되지 않은 HTTP로도 전송되므로
+외부에 공개할 때는 HTTPS 프록시 뒤에 두세요.
+
 ## Docker
 
 ```bash
@@ -147,7 +165,8 @@ docker compose -f project/serving_app/docker-compose.yml up --build -d
 docker compose -f project/serving_app/docker-compose.yml logs -f serving-app
 ```
 
-[컨테이너 Dashboard](http://localhost:8099/)에서 확인합니다.
+[컨테이너 Dashboard](http://localhost:8099/)에서 확인합니다. 기본으로 이 컴퓨터에서만 접속할 수 있습니다.
+다른 기기에서 접속하려면 `API_KEY=원하는-키 BIND_ADDRESS=0.0.0.0`을 앞에 붙여 실행합니다.
 `AUTO_PREPARE=1`, `MODEL_SOURCE=mlflow`가 기본입니다. 처음에는 일별 모델을 학습·검증·등록하고,
 기존 일별 Production이 있으면 재시작 시 재사용합니다. 게이트 미통과 시 시작을 중단합니다.
 기존 시간별 모델이 있는 볼륨도 일별 모델 이름·예측 DB·시연 로그가 분리되어 공존합니다.

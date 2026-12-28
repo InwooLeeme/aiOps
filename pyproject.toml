@@ -1,7 +1,7 @@
 [project]
 name = "aiops"
 version = "0.1.0"
-description = "HAIC LSTM model serving and MLOps practice"
+description = "Jeju daily solar generation forecast and AIOps service"
 readme = "README.md"
 requires-python = ">=3.11,<3.12"
 dependencies = [
@@ -9,9 +9,9 @@ dependencies = [
     "pydantic==2.13.3",
     "numpy==2.4.4",
     "tensorflow==2.21.0",
-    "mlflow==3.16.0",
+    "mlflow==3.18.0",
     "requests==2.33.1",
-    "python-multipart==0.0.20",
+    "python-multipart>=0.0.31,<0.1",
     "uvicorn[standard]==0.46.0",
 ]
 

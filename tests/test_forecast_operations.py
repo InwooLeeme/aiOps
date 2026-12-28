@@ -90,7 +90,9 @@ class ForecastOperationsTests(unittest.TestCase):
                 for _ in range(2):
                     client.post(
                         "/data/upload",
-                        files={"file": ("data.csv", csv_bytes(self.rows), "text/csv")},
+                        files={
+                            "file": ("data.csv", csv_bytes(self.rows[:16]), "text/csv")
+                        },
                     )
             data = client.get("/predictions/recent").json()
             self.assertEqual(len(data["records"]), 1)

@@ -6,6 +6,7 @@
 
 import argparse
 import json
+import os
 
 import requests
 
@@ -29,6 +30,7 @@ def main(argv=None):
         parser.error("timeout은 양수여야 합니다")
     names = list(TARGETS) if args.target == "both" else [args.target]
     scenarios = ["normal", "drift"] if args.scenario == "both" else [args.scenario]
+    headers = {"X-API-Key": key} if (key := os.getenv("API_KEY")) else {}
     results = []
     for scenario in scenarios:
         payload = {"start_timestamp": args.start, "scenario": scenario}
@@ -38,6 +40,7 @@ def main(argv=None):
                 response = requests.post(
                     TARGETS[name] + "/simulation/run",
                     json=payload,
+                    headers=headers,
                     timeout=args.timeout,
                 )
                 response.raise_for_status()
