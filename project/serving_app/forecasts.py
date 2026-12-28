@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from data.daily_features import KST, parse_timestamp
 
 from serving_app import config
-from serving_app.monitoring.drift_detector import assess_drift
+from serving_app.monitoring.drift_detector import assess_drift, drift_rule
 
 
 def now_kst():
@@ -117,7 +117,7 @@ def monitoring_records(db, version):
 
 def summary(path, model):
     version = str(model.registry_version or model.version) if model else None
-    threshold = model.metadata.get("drift_threshold_mwh") if model else None
+    rule = drift_rule(model.metadata if model else None)
     with database(path) as db:
         records = [
             dict(r)
@@ -143,7 +143,7 @@ def summary(path, model):
         )
     return {
         "records": records,
-        "monitoring": assess_drift(monitored, threshold),
+        "monitoring": assess_drift(monitored, **rule),
         "model_version": version,
         "pending_count": pending,
         "last_evaluation": json.loads(last[0]) if last else None,
@@ -184,7 +184,8 @@ def reconcile(path, rows):
         with database(path) as db:
             db.execute("BEGIN IMMEDIATE")
             records = monitoring_records(db, version)
-            check = assess_drift(records, model.metadata.get("drift_threshold_mwh"))
+            rule = drift_rule(model.metadata)
+            check = assess_drift(records, **rule)
             if not check["ready"]:
                 return {"matched": matched, "status": "waiting", "monitoring": check}
             cutoff = records[-1]["timestamp"]
@@ -231,7 +232,7 @@ def reconcile(path, rows):
         try:
             check = check_and_trigger(
                 records,
-                model.metadata.get("drift_threshold_mwh"),
+                **rule,
                 rows=rows,
                 incumbent=model,
             )

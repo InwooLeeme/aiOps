@@ -168,7 +168,8 @@ class DashboardTests(unittest.TestCase):
                 self.assertEqual(response.json()["unit"], "MWh")
                 self.assertEqual(response.json()["seq_len"], 14)
                 self.assertEqual(response.json()["n_features"], 8)
-                self.assertIsNone(response.json()["rmse_threshold"])
+                self.assertIsNone(response.json()["drift_threshold"])
+                self.assertEqual(response.json()["drift_metric"], "rmse")
 
     def test_registry_history_keeps_archived_stage_and_flags_stale_serving_cache(self):
         previous_uri = mlflow.get_tracking_uri()

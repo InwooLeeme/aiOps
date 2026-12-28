@@ -18,6 +18,7 @@ from serving_app import config, model_loader
 from serving_app.monitoring.drift_detector import (
     WINDOW_SIZE,
     assess_drift,
+    drift_rule,
 )
 from serving_app.request_metrics import log_path, summarize
 from serving_app.routers.predict import recent_predictions
@@ -36,14 +37,16 @@ def finite_metric(value):
 @router.get("/metrics/summary")
 def metrics_summary(request: Request, window: Literal["5m", "1h", "6h", "24h"] = "5m"):
     result = summarize(log_path(request), window)
-    threshold = finite_metric(model_metadata().get("drift_threshold_mwh"))
-    result["drift"] = assess_drift(list(recent_predictions), threshold)
+    result["drift"] = assess_drift(
+        list(recent_predictions), **drift_rule(model_metadata())
+    )
     return result
 
 
 @router.get("/system/info")
 def system_info():
     metadata = model_metadata()
+    rule = drift_rule(metadata)
     return {
         "seq_len": SEQ_LEN,
         "n_features": len(FEATURE_COLUMNS),
@@ -52,7 +55,8 @@ def system_info():
         "granularity": "daily",
         "rmse_gate": finite_metric(metadata.get("gate_baseline_rmse")),
         "window_size": WINDOW_SIZE,
-        "rmse_threshold": finite_metric(metadata.get("drift_threshold_mwh")),
+        "drift_metric": rule["metric"],
+        "drift_threshold": finite_metric(rule["threshold"]),
         "base_epochs": config.BASE_EPOCHS,
         "fine_tune_epochs": config.FINE_TUNE_EPOCHS,
         "fine_tune_lr": config.FINE_TUNE_LR,

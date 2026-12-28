@@ -11,6 +11,8 @@ DEFAULT_TRACKING_URI = f"sqlite:///{RUNTIME_DIR / 'mlflow.db'}"
 ARTIFACT_DIR = RUNTIME_DIR / "mlartifacts"
 SEED = 42
 MODEL_NAME = "JejuSolarDailyPredictor"
+# 시연 후보는 운영 레지스트리와 서빙 캐시에 섞이지 않도록 별도 이름에 등록한다.
+DEMO_MODEL_NAME = "JejuSolarDailyPredictor-Demo"
 BASE_EPOCHS = 20
 FINE_TUNE_EPOCHS = 10
 FINE_TUNE_LR = 1e-4
