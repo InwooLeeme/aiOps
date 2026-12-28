@@ -7,7 +7,8 @@ import os
 from pathlib import Path
 from threading import RLock
 
-from data.daily_features import FEATURE_COLUMNS, SEQ_LEN, SolarScaler
+from data import weather
+from data.daily_features import ALL_FEATURES, FEATURE_COLUMNS, SEQ_LEN, SolarScaler
 
 from serving_app.config import DEMO_MODEL_NAME, MODEL_DIR, MODEL_NAME
 
@@ -32,7 +33,7 @@ def read_bundle(directory: Path):
         )
     metadata = json.loads(paths["metadata.json"].read_text(encoding="utf-8"))
     if (
-        metadata.get("feature_columns") != FEATURE_COLUMNS
+        metadata.get("feature_columns") not in (FEATURE_COLUMNS, ALL_FEATURES)
         or metadata.get("seq_len") != SEQ_LEN
     ):
         raise ValueError("모델의 feature_columns/seq_len이 현재 태양광 입력과 다릅니다")
@@ -46,7 +47,10 @@ def read_bundle(directory: Path):
     for name in ("model.keras", "scaler.json"):
         if metadata.get("artifact_sha256", {}).get(name) != artifact_hash(paths[name]):
             raise ValueError(f"모델 artifact 버전이 일치하지 않습니다: {name}")
-    return SolarScaler.load(paths["scaler.json"]), metadata
+    scaler = SolarScaler.load(paths["scaler.json"])
+    if scaler.features != metadata["feature_columns"]:
+        raise ValueError("모델과 스케일러의 입력 특징이 다릅니다")
+    return scaler, metadata
 
 
 class LoadedModel:
@@ -64,13 +68,22 @@ class LoadedModel:
         self.registry_version = registry_version
         self.metadata = metadata or {}
 
-    def predict_one(self, sequence: list[dict]) -> float:
+    def predict_one(self, sequence: list[dict], forecast: dict | None = None) -> float:
+        """forecast를 생략하면 저장된 대상일 예보를 찾아 쓴다."""
         import numpy as np
 
         if len(sequence) != SEQ_LEN:
             raise ValueError(f"정확히 {SEQ_LEN}일의 입력이 필요합니다")
+        if self.scaler.uses_forecast and forecast is None:
+            day = weather.next_day(sequence[-1]["timestamp"])
+            forecast = weather.lookup(day)
+            if forecast is None:
+                raise ValueError(
+                    f"{day} 기상예보가 없습니다. target_forecast를 함께 보내거나 "
+                    "scripts/fetch_weather_forecast.py로 예보를 받으세요"
+                )
         x = np.asarray(
-            [[self.scaler.transform_point(row) for row in sequence]], dtype="float32"
+            [self.scaler.transform_window(sequence, forecast)], dtype="float32"
         )
         predicted = float(
             np.asarray(self._keras_model(x, training=False)).reshape(-1)[0]

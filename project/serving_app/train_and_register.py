@@ -13,8 +13,8 @@ from zoneinfo import ZoneInfo
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import numpy as np
+from data import weather
 from data.daily_features import (
-    FEATURE_COLUMNS,
     SEQ_LEN,
     SolarScaler,
     load_rows,
@@ -80,11 +80,17 @@ def _partition(windows, scaler):
     transformed = {}
     inputs, targets, timestamps, persistence, weekly_mean = [], [], [], [], []
     for window, target in windows:
+        extra = []
+        if scaler.uses_forecast:
+            forecast = weather.lookup(target["timestamp"])
+            if forecast is None:
+                continue  # 예보가 없는 날짜를 다른 값으로 채우지 않는다.
+            extra = scaler.transform_forecast(forecast, window[-1]["capacity_mw"])
         for point in window:
             key = point["timestamp"]
             if key not in transformed:
                 transformed[key] = scaler.transform_point(point)
-        inputs.append([transformed[p["timestamp"]] for p in window])
+        inputs.append([transformed[p["timestamp"]] + extra for p in window])
         targets.append(target["generation_mwh"])
         timestamps.append(target["timestamp"])
         persistence.append(window[-1]["generation_mwh"])
@@ -103,7 +109,14 @@ def prepare_training_data(rows: list[dict]) -> dict:
     fitting = [r for r in rows if r["timestamp"] < "2023-01-01"]
     if not fitting:
         raise ValueError("2023년 이전 학습 데이터가 필요합니다")
-    scaler = SolarScaler().fit(fitting)
+    vectors = [
+        weather.feature_vector(forecast, window[-1]["capacity_mw"])
+        for window, target in sample_windows(fitting)
+        if (forecast := weather.lookup(target["timestamp"]))
+    ]
+    if not vectors:
+        raise ValueError("학습 기간의 기상예보가 필요합니다")
+    scaler = SolarScaler().fit(fitting, vectors)
     groups = {"train": [], "validation": [], "test": []}
     for window, target in sample_windows(rows):
         timestamp = target["timestamp"]
@@ -209,7 +222,7 @@ def _fit(model, scaler, train, validation, epochs):
     )
 
 
-def _metadata(train, validation, metrics, epochs, mode, wape_threshold):
+def _metadata(train, validation, metrics, epochs, mode, wape_threshold, scaler):
     return {
         "training_end": train["timestamps"][-1],
         "training_start": train["timestamps"][0],
@@ -227,7 +240,7 @@ def _metadata(train, validation, metrics, epochs, mode, wape_threshold):
             f"p{THRESHOLD_PERCENTILE} of rolling 14-day WAPE on held-out periods; "
             "fine-tuned models inherit it; falls back to 1.5 * validation RMSE"
         ),
-        "feature_columns": FEATURE_COLUMNS,
+        "feature_columns": scaler.features,
         "seq_len": SEQ_LEN,
         "unit": "MWh",
         "granularity": "daily",
@@ -253,7 +266,7 @@ def save_bundle(model, scaler, metadata: dict, directory: Path) -> dict:
         scaler.save(temp / "scaler.json")
         metadata = {
             **metadata,
-            "feature_columns": FEATURE_COLUMNS,
+            "feature_columns": scaler.features,
             "seq_len": SEQ_LEN,
             "unit": "MWh",
             "granularity": "daily",
@@ -283,7 +296,7 @@ def select_daily_candidate(model, scaler, train, selection):
     scores = {"lstm_or_fine_tune": _evaluate(model, selection, scaler)["model"]}
     selected, selected_alpha = "lstm_or_fine_tune", None
     for alpha in (0.01, 0.1, 1.0, 10.0):
-        candidate = build_daily_residual()
+        candidate = build_daily_residual(train["X"].shape[-1])
         fit_daily_residual(candidate, scaler, train, alpha=alpha)
         name = f"daily_ridge_{alpha:g}"
         scores[name] = _evaluate(candidate, selection, scaler)["model"]
@@ -302,7 +315,7 @@ def _train(rows, epochs):
     selection, validation_partition = split_selection_validation(prepared["validation"])
     prepared["selection"] = selection
     prepared["validation"] = validation_partition
-    model = build_model()
+    model = build_model(n_features=prepared["train"]["X"].shape[-1])
     _fit(model, prepared["scaler"], prepared["train"], selection, epochs)
     model, selected, alpha, candidates = select_daily_candidate(
         model, prepared["scaler"], prepared["train"], selection
@@ -324,6 +337,7 @@ def _train(rows, epochs):
         epochs,
         "scratch",
         _wape_threshold(model, prepared["scaler"], selection, prepared["validation"]),
+        prepared["scaler"],
     )
     metadata.update(
         selected_candidate=selected,
@@ -554,6 +568,7 @@ def fine_tune(
         epochs,
         "fine-tune",
         wape_threshold,
+        incumbent.scaler,
     )
     metadata.update(
         scaler_fit_end=incumbent.metadata.get("scaler_fit_end"),

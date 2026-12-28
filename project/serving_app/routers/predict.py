@@ -59,7 +59,11 @@ def predict(req: PredictRequest, request: Request):
     if context["forecast_context"] == "future_input":
         raise HTTPException(422, "아직 관측할 수 없는 미래 시각의 입력입니다")
     try:
-        value = model.predict_one(sequence)
+        value = (
+            model.predict_one(sequence, req.target_forecast.model_dump())
+            if req.target_forecast
+            else model.predict_one(sequence)
+        )
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     if not math.isfinite(value):
