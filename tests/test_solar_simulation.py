@@ -210,22 +210,28 @@ class SimulationTests(unittest.TestCase):
         self.assertEqual(result["drift_check"]["new_count"], 0)
         self.assertEqual(len(predict.recent_predictions), 14)
 
-    def test_gate_pass_activates_operating_model_and_clears_old_errors(self):
+    def test_gate_pass_registers_demo_candidate_and_keeps_operating_model(self):
         self.train.return_value = {
             "gate_passed": True,
             "promoted": False,
             "version": "2",
             "rmse": 5.0,
         }
-        loaded = SimpleNamespace(registry_version="2")
-        with patch.object(
-            model_loader, "promote_candidate", return_value=loaded
-        ) as promote:
+        with (
+            patch.object(model_loader, "verify_demo_candidate") as verify,
+            patch.object(model_loader, "promote_candidate") as promote,
+        ):
             result = self.run_batch("drift")
-        self.assertEqual(result["served_model_version"], "2")
-        self.assertTrue(result["retraining"]["promoted"])
-        self.assertIs(promote.call_args.args[1], self.model)
-        self.assertEqual(predict.recent_predictions, [])
+        promote.assert_not_called()
+        self.assertIs(verify.call_args.args[1], self.model)
+        self.assertEqual(
+            self.train.call_args.kwargs["model_name"], "JejuSolarDailyPredictor-Demo"
+        )
+        self.assertEqual(result["retraining"]["status"], "demo_verified")
+        self.assertFalse(result["retraining"]["promoted"])
+        self.assertEqual(result["demo_model_version"], "2")
+        self.assertEqual(result["served_model_version"], "1")
+        self.assertIs(model_loader._model_cache, self.model)
 
     def test_load_failure_does_not_claim_promotion(self):
         self.train.return_value = {
@@ -235,7 +241,7 @@ class SimulationTests(unittest.TestCase):
             "rmse": 5.0,
         }
         with patch.object(
-            model_loader, "promote_candidate", side_effect=ValueError("bad bundle")
+            model_loader, "verify_demo_candidate", side_effect=ValueError("bad bundle")
         ):
             result = self.run_batch("drift")
         self.assertEqual(result["retraining"]["status"], "activation_failed")

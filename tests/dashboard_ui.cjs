@@ -9,6 +9,13 @@ for (const [status,promoted,expected] of [['promoted',true,'운영 v2'],['gate_r
   assert.ok(elements.get('simulation-status').innerHTML.includes(expected),elements.get('simulation-status').innerHTML);
   if(!promoted)assert.ok(elements.get('pipeline-track').innerHTML.includes('기존 버전 유지'));
 }
+// 시연 후보가 통과해도 운영 모델이 교체됐다고 표시하면 안 된다.
+context.result={scenario:'drift',base_model_version:'1',served_model_version:'1',demo_model_version:'4',model_name:'test',completed_at:Date.now()/1000,drift_check:{status:'performance_degraded',ready:true,rmse:30,wape_pct:57,threshold:56.2,metric:'wape'},retraining:{status:'demo_verified',promoted:false,rmse:15}};
+vm.runInContext('renderSimulation(result)',context);
+assert.ok(elements.get('simulation-status').innerHTML.includes('시연 모델 v4 등록 · 운영 v1 유지'));
+assert.ok(!elements.get('simulation-status').innerHTML.includes('교체 완료'));
+assert.ok(elements.get('pipeline-track').innerHTML.includes('운영 모델 유지'));
+assert.ok(elements.get('simulation-summary').innerHTML.includes('WAPE 56.2%'));
 console.log('dashboard UI status checks passed');
 (async()=>{
   context.document.querySelectorAll=()=>[];

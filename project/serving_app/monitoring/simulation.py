@@ -1,4 +1,4 @@
-"""원본 CSV 사본으로 운영 모델의 감시·재학습 파이프라인을 실행한다."""
+"""원본 CSV 사본으로 감시·재학습 흐름을 시연한다. 운영 모델은 바꾸지 않는다."""
 
 import hashlib
 import json
@@ -6,7 +6,7 @@ import logging
 
 from data.daily_features import parse_timestamp
 
-from serving_app.config import MODEL_NAME
+from serving_app.config import DEMO_MODEL_NAME, MODEL_NAME
 
 DEFAULT_START = "2024-07-21T00:00:00"
 logger = logging.getLogger("solar_aiops")
@@ -57,20 +57,16 @@ def run_simulation(
         context_hash,
         strict=True,
         metadata_extra=metadata,
+        demo=True,
     )
     check = batch.drift_check
     trained = check.get("retraining")
-    served = (
-        trained.get("served_model_version")
-        if trained and trained.get("promoted")
-        else base_version
-    )
     logger.info(
-        "[시뮬레이션] %s, 평가 모델 v%s, RMSE=%.3f, 서빙 모델 v%s",
+        "[시뮬레이션] %s, 평가 모델 v%s, RMSE=%.3f, 판정=%s, 운영 모델 유지",
         scenario,
         base_version,
         check["rmse"],
-        served,
+        check["status"],
     )
     return {
         "simulation": True,
@@ -82,7 +78,9 @@ def run_simulation(
         "cutoff_timestamp": batch.records[-1]["timestamp"],
         "base_model_version": base_version,
         "model_name": MODEL_NAME,
-        "served_model_version": served,
+        "served_model_version": base_version,
+        "demo_model_name": DEMO_MODEL_NAME,
+        "demo_model_version": (trained or {}).get("demo_model_version"),
         "records": batch.records,
         "drift_check": check,
         "retraining": trained,

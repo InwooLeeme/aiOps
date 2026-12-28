@@ -312,18 +312,65 @@ class PromotionTests(unittest.TestCase):
             ),
             TestClient(app) as client,
         ):
-            response = client.post(
-                "/simulation/run",
-                json={"scenario": "normal", "start_timestamp": "2024-02-01T00:00:00"},
+            batch = predict.evaluate_batch(
+                decode_csv(path.read_bytes()),
+                self.incumbent,
+                "2024-02-01T00:00:00",
+                14,
+                "source",
             )
-            self.assertEqual(response.status_code, 200, response.text)
-            result = response.json()["drift_check"]["retraining"]
+            result = batch.drift_check["retraining"]
             self.assertTrue(result["promoted"])
             self.assertEqual(result["served_model_version"], "2")
             self.assertEqual(predict.recent_predictions, [])
             prediction = client.post("/predict", json={"sequence": rows[:14]}).json()
             self.assertEqual(prediction["model_version"], "2")
             self.assertEqual(prediction["predicted_generation_mwh"], 6.5)
+
+    def register(self, name, metadata):
+        import mlflow
+        from serving_app.train_and_register import save_bundle
+        from test_day2 import constant_model
+
+        model = constant_model(0.75)
+        with mlflow.start_run(
+            experiment_id=mlflow.get_experiment_by_name("JejuSolar").experiment_id
+        ) as run:
+            mlflow.tensorflow.log_model(model, name="model", pip_requirements=[])
+            save_bundle(model, self.scaler, metadata, self.root / "demo-bundle")
+            mlflow.log_artifacts(str(self.root / "demo-bundle"), "bundle")
+            return str(
+                mlflow.register_model(f"runs:/{run.info.run_id}/model", name).version
+            )
+
+    def test_verified_demo_candidate_leaves_registry_and_serving_untouched(self):
+        from serving_app.config import DEMO_MODEL_NAME
+
+        version = self.register(
+            DEMO_MODEL_NAME,
+            {"gate_passed": True, "parent_version": "1", "simulation": True},
+        )
+        model_loader.verify_demo_candidate(version, self.incumbent, self.sequence)
+        self.assertIs(model_loader.get_model(), self.incumbent)
+        self.assertEqual(
+            self.client.get_model_version(self.name, "1").current_stage, "Production"
+        )
+        self.assertEqual(
+            self.client.get_model_version(DEMO_MODEL_NAME, version).current_stage,
+            "None",
+        )
+
+    def test_simulation_candidate_can_never_be_promoted(self):
+        version = self.register(
+            self.name,
+            {"gate_passed": True, "parent_version": "1", "simulation": True},
+        )
+        with self.assertRaisesRegex(ValueError, "시연"):
+            model_loader.promote_candidate(version, self.incumbent, self.sequence)
+        self.assertIs(model_loader.get_model(), self.incumbent)
+        self.assertEqual(
+            self.client.get_model_version(self.name, "1").current_stage, "Production"
+        )
 
     def test_deferred_registration_never_promotes_until_activation(self):
         import numpy as np
