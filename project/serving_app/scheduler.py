@@ -6,13 +6,17 @@ import os
 from datetime import timedelta
 from pathlib import Path
 
-from data import storage
+from data import storage, weather
 from data.daily_features import SEQ_LEN, load_rows, validate_sequence
 
 from serving_app import forecasts, model_loader
 
 logger = logging.getLogger("solar_aiops")
 POLL_SECONDS = 300
+WAITING = {
+    "waiting_for_data": "전날까지 완전한 14일 관측이 필요합니다",
+    "waiting_for_weather": "오늘 기상예보를 받지 못했습니다",
+}
 
 
 def enabled() -> bool:
@@ -40,6 +44,14 @@ def issue_forecast(path: Path) -> dict:
         window = validate_sequence([rows[day] for day in days])
     except (FileNotFoundError, KeyError, ValueError):
         return {"status": "waiting_for_data"}
+    if model.scaler.uses_forecast:
+        try:
+            if weather.ensure(today) is None:
+                return {"status": "waiting_for_weather"}
+        except (OSError, ValueError, KeyError) as exc:
+            # requests의 통신 오류는 OSError에 포함된다. 다음 확인 때 다시 받는다.
+            logger.info("[자동 예측] 기상예보 받기 실패: %s", exc)
+            return {"status": "waiting_for_weather"}
     value = model.predict_one(window)
     # 학습·추론 중 1시가 지났다면 save_prediction이 운영 집계에서 제외한다.
     context = forecasts.forecast_context(window[-1]["timestamp"])
@@ -66,11 +78,10 @@ async def run(path: Path):
         now = forecasts.now_kst()
         try:
             status = (await asyncio.to_thread(issue_forecast, path))["status"]
-            if status == "waiting_for_data" and waiting_for != now.date():
-                waiting_for = now.date()
+            if status in WAITING and waiting_for != (now.date(), status):
+                waiting_for = (now.date(), status)
                 logger.warning(
-                    "[자동 예측] %s 예측 대기: 전날까지 완전한 14일 관측이 필요합니다",
-                    waiting_for,
+                    "[자동 예측] %s 예측 대기: %s", now.date(), WAITING[status]
                 )
         except Exception:
             logger.exception("[자동 예측] 실패: 다음 확인 때 다시 시도합니다")

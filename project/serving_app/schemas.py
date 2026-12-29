@@ -2,6 +2,7 @@
 
 from typing import Literal
 
+from data import weather
 from data.daily_features import SEQ_LEN, parse_timestamp, validate_sequence
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -23,9 +24,26 @@ class DailyPoint(BaseModel):
         return parse_timestamp(value).isoformat()
 
 
+class TargetForecast(BaseModel):
+    """예측 대상일의 예보. 생략하면 서버에 저장된 예보를 쓴다."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    forecast_temperature: float
+    forecast_humidity: float
+    forecast_wind_speed: float
+    forecast_cloud_cover: float
+    forecast_radiation: float
+
+    @model_validator(mode="after")
+    def within_physical_range(self):
+        weather.validate_point(self.model_dump())
+        return self
+
+
 class PredictRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     sequence: list[DailyPoint] = Field(min_length=SEQ_LEN, max_length=SEQ_LEN)
+    target_forecast: TargetForecast | None = None
 
     @model_validator(mode="after")
     def continuous_days(self):
