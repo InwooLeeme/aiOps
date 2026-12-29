@@ -1,4 +1,4 @@
-"""최근 14일 예측 오차 감시. 성능 저하만으로 개념 드리프트를 단정하지 않는다."""
+"""최근 14건 예측 오차 감시. 성능 저하만으로 개념 드리프트를 단정하지 않는다."""
 
 import math
 from datetime import timedelta
@@ -8,23 +8,27 @@ from data.daily_features import parse_timestamp
 from serving_app.evaluation import wape_pct
 
 WINDOW_SIZE = 14
+# 결측이 있어도 멈추지 않도록 최근 21일 안의 14건이면 평가한다.
+MAX_SPAN_DAYS = 21
 # 거짓 경보는 승격 게이트가 막지만 놓친 저하는 그대로 남으므로 상위 10%부터 감지한다.
 THRESHOLD_PERCENTILE = 90
 
 
 def rolling_wape(records: list[dict]) -> list[float]:
-    """날짜가 연속된 모든 14일 구간의 WAPE. 운영 판정과 같은 구간 규칙을 쓴다."""
+    """최근 21일 안의 14건으로 만든 모든 구간의 WAPE. 운영 판정과 같은 규칙이다."""
     by_day = {parse_timestamp(r["timestamp"]): r for r in records}
+    days = sorted(by_day)
     scores = []
-    for start in sorted(by_day):
-        days = [start + timedelta(days=i) for i in range(WINDOW_SIZE)]
-        if all(day in by_day for day in days):
-            window = [by_day[day] for day in days]
-            score = wape_pct(
-                [r["actual"] for r in window], [r["predicted"] for r in window]
-            )
-            if score is not None:
-                scores.append(score)
+    for end in range(WINDOW_SIZE, len(days) + 1):
+        window = days[end - WINDOW_SIZE : end]
+        if (window[-1] - window[0]).days >= MAX_SPAN_DAYS:
+            continue
+        score = wape_pct(
+            [by_day[day]["actual"] for day in window],
+            [by_day[day]["predicted"] for day in window],
+        )
+        if score is not None:
+            scores.append(score)
     return scores
 
 
@@ -40,10 +44,18 @@ def calibrate_wape_threshold(records: list[dict]) -> float | None:
     return max(1e-6, value)
 
 
-def drift_rule(metadata: dict | None) -> dict:
-    """모델의 감지 기준. WAPE 기준이 없는 기존 모델은 RMSE 기준을 계속 쓴다."""
+def drift_rule(metadata: dict | None, records: list[dict] = ()) -> dict:
+    """모델의 감지 기준. WAPE 기준이 없는 기존 모델은 RMSE 기준을 계속 쓴다.
+
+    예비 모델은 원래 오차가 더 크므로, 예비 예측이 섞인 만큼 기준도 섞어서 쓴다.
+    """
     metadata = metadata or {}
     wape = metadata.get("drift_threshold_wape_pct")
+    backup = (metadata.get("fallback") or {}).get("drift_threshold_wape_pct")
+    if wape is not None and backup is not None and records:
+        recent = sorted(records, key=lambda r: r["timestamp"])[-WINDOW_SIZE:]
+        share = sum(r.get("kind") == "fallback" for r in recent) / len(recent)
+        wape = wape * (1 - share) + backup * share
     if wape is not None:
         return {"threshold": wape, "metric": "wape"}
     return {"threshold": metadata.get("drift_threshold_mwh"), "metric": "rmse"}
@@ -71,8 +83,11 @@ def assess_drift(
     }
     recent = sorted(unique.values(), key=lambda r: r["timestamp"])
     if recent:
-        cutoff = parse_timestamp(recent[-1]["timestamp"]) - timedelta(days=WINDOW_SIZE)
+        cutoff = parse_timestamp(recent[-1]["timestamp"]) - timedelta(
+            days=MAX_SPAN_DAYS
+        )
         recent = [r for r in recent if parse_timestamp(r["timestamp"]) > cutoff]
+        recent = recent[-WINDOW_SIZE:]
     ready = len(recent) >= WINDOW_SIZE
     result = {
         "count": len(recent),

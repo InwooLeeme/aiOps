@@ -120,11 +120,17 @@ class PipelineTests(unittest.TestCase):
                 self.assertEqual(result["drift_check"]["count"], 7)
                 self.training.assert_not_called()
 
-    def test_gap_does_not_count_as_continuous_week(self):
+    def test_long_gap_blocks_evaluation_but_short_gap_does_not(self):
         self.evaluate(limit=7)
-        result = self.evaluate("2024-02-09T00:00:00", 7)
+        result = self.evaluate("2024-02-16T00:00:00", 7)
         self.assertFalse(result["drift_check"]["ready"])
         self.training.assert_not_called()
+        predict._last_replay.clear()
+        predict._batch_contexts.clear()
+        (self.root / "replay.jsonl").unlink()
+        self.evaluate(limit=7)
+        result = self.evaluate("2024-02-09T00:00:00", 7)
+        self.assertTrue(result["drift_check"]["ready"])
 
     def test_normal_or_local_batches_never_train(self):
         self.model.metadata["drift_threshold_mwh"] = 200.0
@@ -244,6 +250,39 @@ class PromotionTests(unittest.TestCase):
         self.assertEqual(self.stage(self.name, "2"), "Production")
         self.assertEqual(self.stage(self.name, "1"), "Archived")
         self.assertEqual(model_loader._load_from_mlflow().registry_version, "2")
+
+    def test_rollback_restores_a_former_production_version_only(self):
+        from data import storage
+        from serving_app import forecasts
+
+        rows = hourly_rows(20, "2024-01-01T00:00:00")
+        path = self.root / "sample.csv"
+        path.write_bytes(csv_bytes(rows))
+        self.assertTrue(storage.SAMPLE_CSV.is_file())
+        with (
+            patch.dict(os.environ, {"LOADING_MODE": "lazy", "API_KEY": ""}),
+            patch("serving_app.routers.dashboard.SAMPLE_CSV", path),
+            TestClient(app) as client,
+        ):
+
+            def rollback(version):
+                return client.post("/models/rollback", json={"version": version})
+
+            # 승격한 적 없는 버전, 없는 버전, 잘못된 형식은 거부한다.
+            for version in ("2", "9", "../1"):
+                self.assertEqual(rollback(version).status_code, 422)
+            model_loader.promote_candidate("2", self.incumbent, self.sequence)
+            with predict._replay_lock:
+                self.assertEqual(rollback("1").status_code, 409)
+            self.assertEqual(self.stage(self.name, "2"), "Production")
+            response = rollback("1")
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(self.stage(self.name, "1"), "Production")
+            self.assertEqual(self.stage(self.name, "2"), "Archived")
+            self.assertEqual(model_loader.get_model().registry_version, "1")
+            with forecasts.database(self.root / "forecasts.db") as db:
+                reset = db.execute("SELECT * FROM monitoring_resets").fetchall()
+            self.assertEqual([r["model_version"] for r in reset], ["1"])
 
     def test_missing_model_has_no_production(self):
         self.assertIsNone(registry.production_version(self.client, "unknown"))

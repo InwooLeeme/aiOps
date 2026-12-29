@@ -265,7 +265,7 @@ class ForecastOperationsTests(unittest.TestCase):
                         "INSERT INTO forecasts SELECT ?, model_version, ?, "
                         "input_end_timestamp, issued_at, predicted, "
                         "monitoring_eligible, exclusion_reason, forecast_context, "
-                        "NULL FROM forecasts LIMIT 1",
+                        "NULL, kind FROM forecasts LIMIT 1",
                         (stamp, stamp),
                     )
 
