@@ -74,6 +74,7 @@ def system_info():
         "fine_tune_lr": config.FINE_TUNE_LR,
         "api_key_required": bool(os.getenv("API_KEY")),
         "auto_forecast": scheduler.enabled(),
+        "capacity_factor": (metadata.get("capacity_scope") or {}).get("factor", 1),
         "alerts_enabled": alerts.enabled(),
         "fallback_ready": bool(metadata.get("fallback")),
         "model_source": os.getenv("MODEL_SOURCE", "local"),

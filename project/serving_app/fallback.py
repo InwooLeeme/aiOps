@@ -10,6 +10,7 @@ from datetime import timedelta
 
 import numpy as np
 from data import weather
+from data.capacity import NO_SCOPE, CapacityScope
 from data.daily_features import parse_timestamp
 
 from serving_app.reference import GenerationLevel
@@ -75,9 +76,14 @@ def forecast_for(timestamp, version: int = VERSION) -> dict | None:
     return lookup(timestamp)
 
 
-def samples(rows: list[dict], reference, version: int = VERSION) -> list[Sample]:
+def samples(
+    rows: list[dict],
+    reference,
+    version: int = VERSION,
+    scope: CapacityScope = NO_SCOPE,
+) -> list[Sample]:
     """대상일의 설비용량과 관측은 쓰지 않고 그 전날까지의 값만 쓴다."""
-    levels = GenerationLevel(rows, reference)
+    levels = GenerationLevel(rows, reference, scope)
     result, capacity, known_at = [], None, None
     for row in sorted(rows, key=lambda r: r["timestamp"]):
         stamp = parse_timestamp(row["timestamp"])
@@ -88,7 +94,9 @@ def samples(rows: list[dict], reference, version: int = VERSION) -> list[Sample]
                 Sample(
                     row["timestamp"],
                     features(row["timestamp"], forecast),
-                    capacity * 24 * levels.factor(row["timestamp"]),
+                    scope.apply(row["timestamp"], capacity)
+                    * 24
+                    * levels.factor(row["timestamp"]),
                     float(row["generation_mwh"]),
                 )
             )
@@ -98,9 +106,17 @@ def samples(rows: list[dict], reference, version: int = VERSION) -> list[Sample]
 
 
 class FallbackModel:
-    def __init__(self, center, scale, weights, reference=None, version=VERSION):
+    def __init__(
+        self,
+        center,
+        scale,
+        weights,
+        reference=None,
+        version=VERSION,
+        scope: CapacityScope = NO_SCOPE,
+    ):
         self.center, self.scale, self.weights = center, scale, weights
-        self.reference, self.version = reference, version
+        self.reference, self.version, self.scope = reference, version, scope
 
     def _matrix(self, inputs) -> np.ndarray:
         scale = np.asarray(self.scale)
@@ -118,7 +134,7 @@ class FallbackModel:
             inputs, scale = _legacy_features(timestamp, capacity_mw, forecast), 1.0
         else:
             inputs = features(timestamp, forecast)
-            scale = capacity_mw * 24 * level
+            scale = self.scope.apply(timestamp, capacity_mw) * 24 * level
         value = float(self.predict_many([Sample(str(timestamp), inputs, scale, 0)])[0])
         if not math.isfinite(value):
             raise ValueError("예비 모델이 유한한 발전량을 반환하지 않았습니다")
@@ -132,7 +148,7 @@ class FallbackModel:
         """최근 발전 수준 보정값. 보정이 없던 버전 1은 항상 1."""
         if self.version == 1 or not self.reference:
             return 1.0
-        return GenerationLevel(rows, self.reference).factor(timestamp)
+        return GenerationLevel(rows, self.reference, self.scope).factor(timestamp)
 
     def rmse(self, data: list[Sample]) -> float:
         errors = self.predict_many(data) - np.asarray([s.actual for s in data])
@@ -155,6 +171,7 @@ class FallbackModel:
             "scale": list(self.scale),
             "weights": list(self.weights),
             "reference": self.reference,
+            "capacity_scope": self.scope.to_dict(),
         }
 
     @classmethod
@@ -173,6 +190,7 @@ class FallbackModel:
             saved["weights"],
             saved["reference"],
             saved["version"],
+            CapacityScope.from_dict(saved.get("capacity_scope")),
         )
 
 
@@ -181,6 +199,7 @@ def fit(
     selection: list[Sample],
     reference,
     version: int = VERSION,
+    scope: CapacityScope = NO_SCOPE,
 ) -> FallbackModel:
     """규제 강도는 선택 구간 RMSE로만 고른다."""
     if not train or not selection:
@@ -197,7 +216,12 @@ def fit(
         weights = np.linalg.solve(x.T @ x + penalty, x.T @ y)
         candidates.append(
             FallbackModel(
-                center.tolist(), scale.tolist(), weights.tolist(), reference, version
+                center.tolist(),
+                scale.tolist(),
+                weights.tolist(),
+                reference,
+                version,
+                scope,
             )
         )
     return min(candidates, key=lambda model: model.rmse(selection))

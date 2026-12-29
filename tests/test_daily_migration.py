@@ -40,6 +40,16 @@ class DailyMigrationTests(unittest.TestCase):
         self.assertEqual(saved, source)
         self.assertEqual(sum(daily.complete_point(r) for r in saved), 2098)
 
+    def test_2025_file_is_complete_except_wind(self):
+        root = Path(__file__).resolve().parents[1] / "project/data"
+        rows = self.daily().load_rows(root / "aggregated/jeju_solar_daily_2025.csv")
+        self.assertEqual(len(rows), 365)
+        self.assertEqual(rows[0]["timestamp"], "2025-01-01T00:00:00")
+        for column in ("generation_mwh", "capacity_mw", "temperature", "cloud_cover"):
+            self.assertTrue(all(r[column] is not None for r in rows))
+        # 원본에 없는 풍속은 채우지 않고 결측으로 둔다.
+        self.assertTrue(all(r["wind_speed"] is None for r in rows))
+
     def test_target_weather_never_enters_input(self):
         daily = self.daily()
         rows = daily.aggregate_hourly(hourly_rows(24 * 15))

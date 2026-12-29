@@ -12,6 +12,7 @@ services:
       AUTO_PREPARE: "1"
       AUTO_FORECAST: ${AUTO_FORECAST:-1}
       API_KEY: ${API_KEY:-}
+      CAPACITY_SCOPE_FACTOR: ${CAPACITY_SCOPE_FACTOR:-}
       ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
     volumes:
       - ./models/solar-daily:/app/serving_app/models/solar-daily:ro
