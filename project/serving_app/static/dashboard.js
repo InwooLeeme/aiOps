@@ -148,7 +148,7 @@ async function loadSystem() {
   $("sequence-length").textContent = data.seq_len;
   $("minimum-rows").textContent = data.seq_len;
   $("system-stats").innerHTML = [
-    ["입력 관측 기간",`${data.seq_len}일`],["입력 피처",data.n_features],["예측 단위",data.unit],["예측 대상",`다음 ${data.horizon_days}일 총발전량`],["기준 모델 RMSE",energy(data.rmse_gate)],["성능 평가 기간",`${data.window_size}일`],
+    ["입력 관측 기간",`${data.seq_len}일`],["입력 피처",`${data.n_features}개${data.uses_forecast ? " · 대상일 예보 포함" : ""}`],["예측 단위",data.unit],["예측 대상",`다음 ${data.horizon_days}일 총발전량`],["기준 모델 RMSE",energy(data.rmse_gate)],["성능 평가 기간",`${data.window_size}일`],
     ["성능 저하 임계값",thresholdText(data.drift_threshold,data.drift_metric)],["BASE EPOCHS",data.base_epochs],
     ["FINE-TUNE EPOCHS",data.fine_tune_epochs],["FINE-TUNE LR",data.fine_tune_lr],
     ["매일 자동 예측",data.auto_forecast ? "사용" : "사용 안 함"],["MODEL_SOURCE",data.model_source],["LOADING_MODE",data.loading_mode]

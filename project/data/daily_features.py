@@ -7,6 +7,8 @@ import math
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from data import weather
+
 SEQ_LEN = 14
 COLUMN_MAP = {
     "시도명": "region",
@@ -27,6 +29,8 @@ NUMERIC_COLUMNS = [
     "cloud_cover",
 ]
 FEATURE_COLUMNS = NUMERIC_COLUMNS + ["year_sin", "year_cos"]
+# 예보를 쓰는 모델의 입력. 예보가 없던 기존 모델은 FEATURE_COLUMNS만 쓴다.
+ALL_FEATURES = FEATURE_COLUMNS + weather.FORECAST_FEATURES
 KST = timezone(timedelta(hours=9))
 
 
@@ -255,7 +259,13 @@ def point_features(row: dict) -> list[float]:
 
 
 class SolarScaler:
-    def fit(self, rows: list[dict]):
+    features = FEATURE_COLUMNS
+
+    @property
+    def uses_forecast(self) -> bool:
+        return len(self.features) > len(FEATURE_COLUMNS)
+
+    def fit(self, rows: list[dict], forecast_vectors: list | None = None):
         points = [point_features(r) for r in rows if complete_point(r)]
         if not points:
             raise ValueError("스케일러를 학습할 완전한 관측값이 없습니다")
@@ -264,15 +274,44 @@ class SolarScaler:
         # 시간 주기는 학습 연도의 범위에 관계없이 정의된 범위를 사용한다.
         self.minimum[-2:] = [-1.0] * 2
         self.maximum[-2:] = [1.0] * 2
+        self.features = FEATURE_COLUMNS
+        if forecast_vectors:
+            columns = list(zip(*forecast_vectors, strict=True))
+            self.minimum += [min(column) for column in columns]
+            self.maximum += [max(column) for column in columns]
+            self.features = ALL_FEATURES
         return self
 
-    def transform_point(self, row: dict) -> list[float]:
+    @staticmethod
+    def _scale(values, minimum, maximum) -> list[float]:
         return [
             (v - lo) / (hi - lo) if hi != lo else v - lo
-            for v, lo, hi in zip(
-                point_features(row), self.minimum, self.maximum, strict=True
-            )
+            for v, lo, hi in zip(values, minimum, maximum, strict=True)
         ]
+
+    def transform_point(self, row: dict) -> list[float]:
+        n = len(FEATURE_COLUMNS)
+        return self._scale(point_features(row), self.minimum[:n], self.maximum[:n])
+
+    def transform_forecast(self, forecast: dict, capacity_mw: float) -> list[float]:
+        n = len(FEATURE_COLUMNS)
+        return self._scale(
+            weather.feature_vector(forecast, capacity_mw),
+            self.minimum[n:],
+            self.maximum[n:],
+        )
+
+    def transform_window(
+        self, window: list[dict], forecast: dict | None = None
+    ) -> list[list[float]]:
+        """14일 관측. 예보 모델이면 대상일 예보를 모든 날짜 행에 같은 값으로 붙인다."""
+        points = [self.transform_point(row) for row in window]
+        if not self.uses_forecast:
+            return points
+        if forecast is None:
+            raise ValueError("예측 대상일의 기상예보가 필요합니다")
+        extra = self.transform_forecast(forecast, window[-1]["capacity_mw"])
+        return [point + extra for point in points]
 
     def scale_target(self, value: float) -> float:
         span = self.maximum[0] - self.minimum[0]
@@ -289,7 +328,7 @@ class SolarScaler:
             json.dumps(
                 {
                     "schema_version": 2,
-                    "features": FEATURE_COLUMNS,
+                    "features": self.features,
                     "seq_len": SEQ_LEN,
                     "minimum": self.minimum,
                     "maximum": self.maximum,
@@ -303,15 +342,14 @@ class SolarScaler:
         payload = json.loads(Path(path).read_text(encoding="utf-8"))
         if (
             payload.get("schema_version") != 2
-            or payload.get("features") != FEATURE_COLUMNS
+            or payload.get("features") not in (FEATURE_COLUMNS, ALL_FEATURES)
             or payload.get("seq_len") != SEQ_LEN
         ):
             raise ValueError("모델 전처리 버전/특징/입력 길이가 일치하지 않습니다")
         scaler = cls()
         scaler.minimum, scaler.maximum = payload["minimum"], payload["maximum"]
-        if len(scaler.minimum) != len(FEATURE_COLUMNS) or len(scaler.maximum) != len(
-            FEATURE_COLUMNS
-        ):
+        scaler.features = payload["features"]
+        if {len(scaler.minimum), len(scaler.maximum)} != {len(scaler.features)}:
             raise ValueError("스케일러 특징 수가 다릅니다")
         if not all(math.isfinite(v) for v in scaler.minimum + scaler.maximum):
             raise ValueError("스케일러에 유효하지 않은 값이 있습니다")
