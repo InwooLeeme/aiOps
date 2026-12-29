@@ -79,11 +79,26 @@ class MonitoringTests(unittest.TestCase):
         )
         self.assertIsNone(rule(None)["threshold"])
 
-    def test_calibration_uses_only_consecutive_14_day_windows(self):
+    def test_calibration_allows_short_gaps_but_not_long_ones(self):
         records = self.records()[:16]
         for i, record in enumerate(records):
             record["predicted"] = 10.0 + i
         # 세 구간의 WAPE는 65%, 75%, 85%이고 90번째 백분위수는 83%다.
         self.assertAlmostEqual(drift_detector.calibrate_wape_threshold(records), 83.0)
         del records[7]
-        self.assertIsNone(drift_detector.calibrate_wape_threshold(records))
+        self.assertEqual(len(drift_detector.rolling_wape(records)), 2)
+        long_gap = self.records()[:7] + self.records()[20:27]
+        self.assertIsNone(drift_detector.calibrate_wape_threshold(long_gap))
+
+    def test_fallback_share_blends_the_threshold(self):
+        metadata = {
+            "drift_threshold_wape_pct": 20.0,
+            "fallback": {"drift_threshold_wape_pct": 40.0},
+        }
+        records = [{**r, "kind": "main"} for r in self.records()[:14]]
+        rule = drift_detector.drift_rule
+        self.assertEqual(rule(metadata, records)["threshold"], 20.0)
+        for record in records[:7]:
+            record["kind"] = "fallback"
+        self.assertEqual(rule(metadata, records)["threshold"], 30.0)
+        self.assertEqual(rule(metadata)["threshold"], 20.0)

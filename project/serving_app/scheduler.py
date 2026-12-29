@@ -9,10 +9,14 @@ from pathlib import Path
 from data import storage, weather
 from data.daily_features import SEQ_LEN, load_rows, validate_sequence
 
-from serving_app import forecasts, model_loader
+from serving_app import alerts, forecasts, model_loader
+from serving_app.fallback import FallbackModel, latest_capacity
 
 logger = logging.getLogger("solar_aiops")
 POLL_SECONDS = 300
+# 관측이 늦게 올라올 수 있으므로 0시 45분까지는 기본 모델을 쓸 수 있는지 기다린다.
+FALLBACK_MINUTE = 45
+ACTUALS_OVERDUE_DAYS = 3
 WAITING = {
     "waiting_for_data": "전날까지 완전한 14일 관측이 필요합니다",
     "waiting_for_weather": "오늘 기상예보를 받지 못했습니다",
@@ -39,12 +43,18 @@ def issue_forecast(path: Path) -> dict:
         ).fetchone()
     if exists:
         return {"status": "already_issued"}
+    window = backup = capacity = None
     try:
-        rows = {r["timestamp"]: r for r in load_rows(storage.latest_upload())}
-        window = validate_sequence([rows[day] for day in days])
+        rows = load_rows(storage.latest_upload())
+        by_day = {r["timestamp"]: r for r in rows}
+        capacity = latest_capacity(rows, today)
+        window = validate_sequence([by_day[day] for day in days])
     except (FileNotFoundError, KeyError, ValueError):
-        return {"status": "waiting_for_data"}
-    if model.scaler.uses_forecast:
+        # 결측은 채우지 않는다. 기다려도 오지 않으면 예보만 쓰는 예비 모델로 예측한다.
+        backup = FallbackModel.from_metadata(model.metadata)
+        if backup is None or capacity is None or now.minute < FALLBACK_MINUTE:
+            return {"status": "waiting_for_data"}
+    if backup or model.scaler.uses_forecast:
         try:
             if weather.ensure(today) is None:
                 return {"status": "waiting_for_weather"}
@@ -52,17 +62,38 @@ def issue_forecast(path: Path) -> dict:
             # requests의 통신 오류는 OSError에 포함된다. 다음 확인 때 다시 받는다.
             logger.info("[자동 예측] 기상예보 받기 실패: %s", exc)
             return {"status": "waiting_for_weather"}
-    value = model.predict_one(window)
+    if backup:
+        value = backup.predict(today, capacity, weather.lookup(today))
+    else:
+        value = model.predict_one(window)
     # 학습·추론 중 1시가 지났다면 save_prediction이 운영 집계에서 제외한다.
-    context = forecasts.forecast_context(window[-1]["timestamp"])
-    record = forecasts.save_prediction(path, context, round(value, 5), model)
+    context = forecasts.forecast_context(days[-1])
+    kind = "fallback" if backup else "main"
+    record = forecasts.save_prediction(path, context, round(value, 5), model, kind=kind)
     logger.info(
-        "[자동 예측] %s 예상 발전량 %.1f MWh, 모델 v%s",
+        "[자동 예측] %s 예상 발전량 %.1f MWh, 모델 v%s%s",
         record["target_timestamp"][:10],
         record["predicted"],
         identity,
+        " (예비)" if backup else "",
     )
+    if backup:
+        alerts.notify(
+            f"fallback:{today.date()}",
+            f"{today.date()} 예측을 예비 모델로 발행했습니다. "
+            "최근 14일 관측에 빠진 날이 있는지 확인하세요",
+        )
     return {"status": "issued", "record": record}
+
+
+def check_overdue(path: Path) -> None:
+    count, oldest = forecasts.overdue_actuals(path, days=ACTUALS_OVERDUE_DAYS)
+    if count:
+        alerts.notify(
+            f"overdue:{forecasts.now_kst().date()}",
+            f"예측 {count}건의 실제 발전량이 {ACTUALS_OVERDUE_DAYS}일 넘게 "
+            f"올라오지 않았습니다(가장 오래된 날짜 {oldest[:10]}). CSV를 업로드하세요",
+        )
 
 
 def seconds_until_next_check(now) -> float:
@@ -78,6 +109,16 @@ async def run(path: Path):
         now = forecasts.now_kst()
         try:
             status = (await asyncio.to_thread(issue_forecast, path))["status"]
+            if status == "outside_window":
+                if waiting_for and waiting_for[0] == now.date():
+                    alerts.notify(
+                        f"missed:{now.date()}",
+                        f"{now.date()} 예측을 발행하지 못했습니다: "
+                        f"{WAITING[waiting_for[1]]}",
+                    )
+                await asyncio.to_thread(check_overdue, path)
+            elif status not in WAITING:
+                waiting_for = None
             if status in WAITING and waiting_for != (now.date(), status):
                 waiting_for = (now.date(), status)
                 logger.warning(
@@ -85,4 +126,8 @@ async def run(path: Path):
                 )
         except Exception:
             logger.exception("[자동 예측] 실패: 다음 확인 때 다시 시도합니다")
+            alerts.notify(
+                f"error:{now.date()}",
+                "자동 예측 중 오류가 발생했습니다. 서버 로그를 확인하세요",
+            )
         await asyncio.sleep(seconds_until_next_check(forecasts.now_kst()))

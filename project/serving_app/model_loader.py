@@ -173,6 +173,35 @@ def promote_candidate(version, incumbent, sequence) -> LoadedModel:
     return replacement
 
 
+def rollback(version, sequence) -> LoadedModel:
+    """예전에 운영했던 버전을 로딩·추론해 본 뒤 Production과 캐시를 되돌린다."""
+    from mlflow.tracking import MlflowClient
+
+    from serving_app.tracking import configure_tracking
+
+    global _model_cache
+    configure_tracking()
+    client = MlflowClient()
+    version = str(version)
+    current = registry.production_version(client, MODEL_NAME)
+    known = {
+        str(v.version): v
+        for v in client.search_model_versions(f"name='{MODEL_NAME}'", max_results=1000)
+    }
+    if version not in known:
+        raise ValueError(f"v{version} 모델이 없습니다")
+    if registry.stage_label(known[version], current) != "Archived":
+        raise ValueError("예전에 운영했던 버전으로만 되돌릴 수 있습니다")
+    replacement = _load_from_mlflow(version=version)
+    if replacement.metadata.get("simulation"):
+        raise ValueError("시연 데이터로 학습한 모델로는 되돌릴 수 없습니다")
+    replacement.predict_one(sequence)
+    with _cache_lock:
+        registry.set_production(client, MODEL_NAME, version)
+        _model_cache = replacement
+    return replacement
+
+
 def _load_model() -> LoadedModel:
     source = os.getenv("MODEL_SOURCE", "local").lower()
     if source == "mlflow":
