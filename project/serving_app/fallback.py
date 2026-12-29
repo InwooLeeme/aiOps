@@ -14,7 +14,8 @@ from data.daily_features import parse_timestamp
 
 from serving_app.reference import GenerationLevel
 
-VERSION = 2
+# 2: 북부 한 지점 예보, 3: 제주 6개 지점 평균 예보. 계산식은 같다.
+VERSION = 3
 ALPHAS = (0.1, 1.0, 10.0, 50.0)
 # 설비용량은 천천히 변하지만 너무 오래된 값은 쓰지 않는다.
 MAX_CAPACITY_AGE_DAYS = 90
@@ -69,13 +70,18 @@ class Sample:
     actual: float
 
 
-def samples(rows: list[dict], reference) -> list[Sample]:
+def forecast_for(timestamp, version: int = VERSION) -> dict | None:
+    lookup = weather.lookup_region if version >= 3 else weather.lookup
+    return lookup(timestamp)
+
+
+def samples(rows: list[dict], reference, version: int = VERSION) -> list[Sample]:
     """대상일의 설비용량과 관측은 쓰지 않고 그 전날까지의 값만 쓴다."""
     levels = GenerationLevel(rows, reference)
     result, capacity, known_at = [], None, None
     for row in sorted(rows, key=lambda r: r["timestamp"]):
         stamp = parse_timestamp(row["timestamp"])
-        forecast = weather.lookup(row["timestamp"])
+        forecast = forecast_for(row["timestamp"], version)
         fresh = known_at and (stamp - known_at).days <= MAX_CAPACITY_AGE_DAYS
         if fresh and forecast and row["generation_mwh"] is not None:
             result.append(
@@ -118,6 +124,10 @@ class FallbackModel:
             raise ValueError("예비 모델이 유한한 발전량을 반환하지 않았습니다")
         return value
 
+    def forecast(self, timestamp) -> dict | None:
+        """이 모델이 학습에 쓴 종류의 저장된 예보."""
+        return forecast_for(timestamp, self.version)
+
     def level(self, rows: list[dict], timestamp) -> float:
         """최근 발전 수준 보정값. 보정이 없던 버전 1은 항상 1."""
         if self.version == 1 or not self.reference:
@@ -158,11 +168,20 @@ class FallbackModel:
             scale = [high - low if high > low else 1.0 for low, high in pairs]
             return cls(saved["minimum"], scale, saved["weights"], version=1)
         return cls(
-            saved["center"], saved["scale"], saved["weights"], saved["reference"]
+            saved["center"],
+            saved["scale"],
+            saved["weights"],
+            saved["reference"],
+            saved["version"],
         )
 
 
-def fit(train: list[Sample], selection: list[Sample], reference) -> FallbackModel:
+def fit(
+    train: list[Sample],
+    selection: list[Sample],
+    reference,
+    version: int = VERSION,
+) -> FallbackModel:
     """규제 강도는 선택 구간 RMSE로만 고른다."""
     if not train or not selection:
         raise ValueError("예비 모델의 학습·선택 자료가 필요합니다")
@@ -177,6 +196,8 @@ def fit(train: list[Sample], selection: list[Sample], reference) -> FallbackMode
         penalty[-1, -1] = 0
         weights = np.linalg.solve(x.T @ x + penalty, x.T @ y)
         candidates.append(
-            FallbackModel(center.tolist(), scale.tolist(), weights.tolist(), reference)
+            FallbackModel(
+                center.tolist(), scale.tolist(), weights.tolist(), reference, version
+            )
         )
     return min(candidates, key=lambda model: model.rmse(selection))

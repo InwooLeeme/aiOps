@@ -1,7 +1,7 @@
 """하루 전에 발표된 예보로 2024년 성능을 다시 평가합니다.
 
 학습용 예보는 발표 직후의 값이라 실제 하루 전 예보보다 정확할 수 있습니다. 같은 모델과
-같은 날짜에서 두 예보의 오차를 비교합니다. 받은 예보는 --csv에 저장해 재사용합니다.
+같은 날짜에서 두 예보의 오차를 비교합니다. 받은 예보는 runtime에 저장해 재사용합니다.
 """
 
 import argparse
@@ -17,25 +17,30 @@ from data.daily_features import load_rows, sample_windows
 DATA = Path(__file__).resolve().parents[1] / "data"
 
 
+def day_ahead(path: Path, points) -> dict[str, dict]:
+    if not path.is_file():
+        result = {}
+        for start, end in weather.date_chunks("2024-01-01", "2024-12-31"):
+            result |= weather.with_retry(weather.fetch_day_ahead, start, end, points)
+            print(f"{path.stem}: {start} ~ {end} 예보 받음", file=sys.stderr)
+        if not result:
+            raise SystemExit("하루 전 예보를 받지 못했습니다")
+        weather.write_csv(path, result)
+    return weather.read_csv(path)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    runtime = DATA.parent / "runtime"
+    parser.add_argument("--csv", type=Path, default=runtime / "day_ahead_2024.csv")
     parser.add_argument(
-        "--csv", type=Path, default=DATA.parent / "runtime" / "day_ahead_2024.csv"
+        "--region-csv", type=Path, default=runtime / "day_ahead_region_2024.csv"
     )
     args = parser.parse_args(argv)
-    if not args.csv.is_file():
-        points = {}
-        for month in range(1, 13):
-            last = 31 if month in (1, 3, 5, 7, 8, 10, 12) else 30
-            last = 29 if month == 2 else last
-            points |= weather.fetch_day_ahead(
-                f"2024-{month:02d}-01", f"2024-{month:02d}-{last}"
-            )
-        if not points:
-            raise SystemExit("하루 전 예보를 받지 못했습니다")
-        weather.write_csv(args.csv, points)
-    day_ahead = weather.read_csv(args.csv)
+    single = day_ahead(args.csv, weather.SINGLE_POINT)
+    region = day_ahead(args.region_csv, weather.REGION_POINTS)
 
+    from serving_app import fallback
     from serving_app.config import BASE_EPOCHS
     from serving_app.model_loader import LoadedModel
     from serving_app.train_and_register import _train, evaluate_predictions
@@ -43,27 +48,42 @@ def main(argv=None):
     rows = load_rows(DATA / "aggregated" / "jeju_solar_daily_2019_2024.csv")
     keras_model, prepared, metadata, _ = _train(rows, BASE_EPOCHS)
     model = LoadedModel(keras_model, prepared["scaler"], "evaluation")
-    samples = [
-        (window, target)
-        for window, target in sample_windows(rows)
-        if target["timestamp"][:4] == "2024"
-        and target["timestamp"][:10] in day_ahead
-        and weather.lookup(target["timestamp"])
+    backup = fallback.FallbackModel.from_metadata(metadata)
+    windows = {t["timestamp"]: w for w, t in sample_windows(rows)}
+    answers = [
+        r["timestamp"]
+        for r in rows
+        if r["timestamp"][:4] == "2024" and r["generation_mwh"] is not None
     ]
-    truth = [target["generation_mwh"] for _, target in samples]
-    stamps = [target["timestamp"] for _, target in samples]
-    result = {"selected_candidate": metadata["selected_candidate"]}
-    for name, find in (
-        ("training_forecast", weather.lookup),
-        ("day_ahead_forecast", lambda stamp: day_ahead[stamp[:10]]),
-    ):
-        predicted = [
-            model.predict_one(window, find(target["timestamp"]))
-            for window, target in samples
-        ]
-        scores = evaluate_predictions(truth, predicted, stamps)
+    actual = {r["timestamp"]: r["generation_mwh"] for r in rows}
+
+    def score(predicted: dict) -> dict:
+        stamps = sorted(predicted)
+        scores = evaluate_predictions(
+            [actual[s] for s in stamps], [predicted[s] for s in stamps], stamps
+        )
         scores.pop("monthly")
-        result[name] = scores
+        return scores
+
+    result = {"selected_candidate": metadata["selected_candidate"]}
+    for name, find, find_region in (
+        ("training_forecast", weather.lookup, weather.lookup_region),
+        ("day_ahead_forecast", lambda s: single[s[:10]], lambda s: region[s[:10]]),
+    ):
+        main_days, gap_days = {}, {}
+        for stamp in answers:
+            if stamp in windows:
+                main_days[stamp] = model.predict_one(windows[stamp], find(stamp))
+            elif capacity := fallback.latest_capacity(rows, stamp):
+                level = backup.level(rows, stamp)
+                gap_days[stamp] = backup.predict(
+                    stamp, capacity, find_region(stamp), level
+                )
+        result[name] = {
+            "main_model": score(main_days),
+            "fallback_days": score(gap_days),
+            "all_days": score({**main_days, **gap_days}),
+        }
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 

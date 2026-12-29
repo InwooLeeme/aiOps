@@ -6,7 +6,7 @@ import unittest
 from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "project"))
 import numpy as np
@@ -40,6 +40,9 @@ class WeatherForecastTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.live = self.root / "live.csv"
         self.stack.enter_context(patch.object(weather, "LIVE_CSV", self.live))
+        self.stack.enter_context(
+            patch.object(weather, "LIVE_REGION_CSV", self.root / "live-region.csv")
+        )
         self.rows = daily_rows(40, "2030-01-01T00:00:00")
         self.scaler = SolarScaler().fit(self.rows, vectors())
         # 마지막 날 일사량 채널만 읽어 예보가 실제로 전달되는지 확인한다.
@@ -156,7 +159,7 @@ class WeatherForecastTests(unittest.TestCase):
             "cloud_cover_mean": [78, 50],
             "shortwave_radiation_sum": [5.2, None],
         }
-        with patch.object(weather, "_request", return_value={"daily": daily}):
+        with patch.object(weather, "_request", return_value=[{"daily": daily}]):
             points = weather.fetch_daily("2030-01-15", "2030-01-16")
         self.assertEqual(list(points), ["2030-01-15"])
         self.assertEqual(points["2030-01-15"]["forecast_cloud_cover"], 7.8)
@@ -175,12 +178,83 @@ class WeatherForecastTests(unittest.TestCase):
         hourly["shortwave_radiation_previous_day1"][:24] = [100.0] * 24
         hourly["cloud_cover_previous_day1"][30] = None
         with patch.object(
-            weather, "_request", return_value={"hourly": {"time": hours, **hourly}}
+            weather, "_request", return_value=[{"hourly": {"time": hours, **hourly}}]
         ):
             points = weather.fetch_day_ahead("2030-01-15", "2030-01-16")
         self.assertEqual(list(points), ["2030-01-15"])
         self.assertAlmostEqual(points["2030-01-15"]["forecast_radiation"], 8.64)
         self.assertEqual(points["2030-01-15"]["forecast_cloud_cover"], 5.0)
+
+    def test_long_periods_are_split_without_gaps_or_overlap(self):
+        chunks = weather.date_chunks("2024-01-01", "2024-12-31")
+        self.assertEqual(chunks[0], ("2024-01-01", "2024-03-30"))
+        self.assertEqual(chunks[-1][1], "2024-12-31")
+        for (_, end), (start, _) in zip(chunks, chunks[1:], strict=False):
+            self.assertEqual(weather.next_day(end), start)
+        self.assertEqual(
+            weather.date_chunks("2024-01-01", "2024-01-01", 1),
+            [("2024-01-01", "2024-01-01")],
+        )
+        with self.assertRaises(ValueError):
+            weather.date_chunks("2024-01-02", "2024-01-01")
+
+    def test_temporary_failures_are_retried_but_bad_requests_are_not(self):
+        import requests
+
+        bad = requests.HTTPError(response=Mock(status_code=400))
+        with patch.object(weather.time, "sleep") as sleep:
+            fetch = Mock(side_effect=[requests.Timeout(), {"ok": 1}])
+            self.assertEqual(weather.with_retry(fetch, "a"), {"ok": 1})
+            self.assertEqual(sleep.call_count, 1)
+            fetch = Mock(side_effect=bad)
+            with self.assertRaises(requests.HTTPError):
+                weather.with_retry(fetch)
+            self.assertEqual(fetch.call_count, 1)
+
+    def test_download_saves_each_part_and_resumes(self):
+        sys.path.insert(0, str(Path(weather.__file__).parents[1] / "scripts"))
+        import fetch_weather_forecast as script
+        import requests
+
+        def days(start, end, url, points=None):
+            return {day: POINT for day, _ in weather.date_chunks(start, end, 1)}
+
+        period = ["--start", "2030-01-01", "--end", "2030-04-30"]
+        failing = [days("2030-01-01", "2030-03-31", ""), requests.Timeout()]
+        with (
+            patch.object(weather, "fetch_daily", side_effect=failing),
+            patch.object(weather, "with_retry", side_effect=lambda f, *a: f(*a)),
+            self.assertRaises(requests.Timeout),
+        ):
+            script.main(period)
+        self.assertEqual(len(weather.read_csv(self.live)), 90)
+        with patch.object(weather, "fetch_daily", side_effect=days) as fetch:
+            script.main(period)
+        # 한 지점은 남은 한 구간, 6개 지점 평균은 두 구간을 받는다.
+        requested = [(c.args[0], len(c.args[3])) for c in fetch.call_args_list]
+        self.assertEqual(
+            requested, [("2030-04-01", 1), ("2030-01-01", 6), ("2030-04-01", 6)]
+        )
+        self.assertEqual(len(weather.read_csv(self.live)), 120)
+        self.assertEqual(len(weather.read_csv(weather.LIVE_REGION_CSV)), 120)
+
+    def test_region_average_requires_every_point(self):
+        def response(radiation):
+            daily = {source: [10, 10] for source, _, _ in weather.SOURCES.values()}
+            return {
+                "daily": daily
+                | {
+                    "time": ["2030-01-15", "2030-01-16"],
+                    "shortwave_radiation_sum": radiation,
+                }
+            }
+
+        answers = [response([6, 6]), response([12, None])]
+        with patch.object(weather, "_request", return_value=answers):
+            points = weather.fetch_daily("2030-01-15", "2030-01-16", points=(1, 2))
+        self.assertEqual(list(points), ["2030-01-15"])
+        self.assertEqual(points["2030-01-15"]["forecast_radiation"], 9.0)
+        self.assertEqual(len(weather.read_csv(weather.REGION_CSV)), 2192)
 
     def test_scheduler_fetches_today_once_and_waits_when_unavailable(self):
         (self.root / "solar_a.csv").write_bytes(csv_bytes(self.rows[:14]))

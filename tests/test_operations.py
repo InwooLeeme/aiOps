@@ -33,7 +33,7 @@ def make_fallback():
     count = len(fallback.features("2030-01-01", POINT))
     # 이용률을 항상 0.025로 예측한다: 200MW × 24시간 × 0.025 = 120MWh.
     return {
-        "version": 2,
+        "version": 3,
         "center": [0.0] * count,
         "scale": [1.0] * count,
         "weights": [0.0] * count + [0.025],
@@ -61,12 +61,14 @@ class OperationsTests(unittest.TestCase):
             patch.object(model_loader, "_model_cache", self.model),
             patch("data.storage.UPLOAD_DIR", str(self.root)),
             patch.object(weather, "LIVE_CSV", self.root / "live.csv"),
+            patch.object(weather, "LIVE_REGION_CSV", self.root / "region.csv"),
             patch.object(alerts, "_sent", {}),
             patch.dict(os.environ, ALERT_WEBHOOK_URL=""),
         ):
             stack.enter_context(context)
         self.notify = stack.enter_context(patch.object(alerts, "notify"))
         weather.save_live({"2030-01-20": POINT})
+        weather.save_live_region({"2030-01-20": POINT})
 
     def at(self, *when):
         return patch.object(forecasts, "now_kst", return_value=datetime(*when))
@@ -148,7 +150,7 @@ class OperationsTests(unittest.TestCase):
     def test_fit_recovers_relation_and_round_trips(self):
         rows = daily_rows(400, "2021-01-01T00:00:00")
         for row in rows:
-            radiation = weather.lookup(row["timestamp"])["forecast_radiation"]
+            radiation = weather.lookup_region(row["timestamp"])["forecast_radiation"]
             row["generation_mwh"] = 200.0 * 24 * 0.01 * radiation
         # 보정값이 항상 1이 되도록 기준 가중치를 비운다.
         data = fallback.samples(rows, [0.0] * 16)
@@ -157,6 +159,29 @@ class OperationsTests(unittest.TestCase):
         restored = fallback.FallbackModel.from_metadata({"fallback": model.to_dict()})
         self.assertEqual(restored.rmse(data), model.rmse(data))
         self.assertIsNone(fallback.FallbackModel.from_metadata({}))
+
+    def test_each_version_reads_the_forecast_it_was_trained_on(self):
+        rainy = {**POINT, "forecast_radiation": 1.0}
+        weather.save_live_region({"2030-01-21": rainy})
+        weather.save_live({"2030-01-21": POINT})
+        saved = {**make_fallback(), "version": 2}
+        old = fallback.FallbackModel.from_metadata({"fallback": saved})
+        new = fallback.FallbackModel.from_metadata({"fallback": make_fallback()})
+        self.assertEqual(old.forecast("2030-01-21"), POINT)
+        self.assertEqual(new.forecast("2030-01-21"), rainy)
+        self.assertEqual(old.to_dict()["version"], 2)
+
+    def test_gap_day_fetches_only_the_regional_forecast(self):
+        self.store([r for r in self.rows[:20] if r["timestamp"][:10] != "2030-01-10"])
+        with (
+            self.at(2030, 1, 21, 0, 50),
+            patch.object(
+                weather, "fetch_daily", return_value={"2030-01-21": POINT}
+            ) as fetch,
+        ):
+            self.assertEqual(scheduler.issue_forecast(self.db)["status"], "issued")
+        self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(fetch.call_args.kwargs["points"], weather.REGION_POINTS)
 
     def test_version_1_bundle_still_predicts_without_level(self):
         # 첫 입력(기온)의 최소-최대 정규화 값만 쓰는 예전 모델.
