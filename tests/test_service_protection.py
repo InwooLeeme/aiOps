@@ -13,6 +13,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "project"))
 from daily_helpers import daily_rows
 from data import daily_features as daily
+from data import storage
 from fastapi.testclient import TestClient
 from serving_app import forecasts, model_loader, scheduler
 from serving_app.main import app
@@ -95,6 +96,34 @@ class ServiceProtectionTests(unittest.TestCase):
         self.rows[0]["generation_mwh"] = 9e9
         response = self.client.post("/predict", json={"sequence": self.rows[:14]})
         self.assertEqual(response.status_code, 422)
+
+    def test_only_old_server_named_uploads_are_pruned(self):
+        manual = self.root / "solar_jeju_2019_2024.csv"
+        manual.write_text("keep")
+        for i in range(4):
+            path = self.root / f"solar_{i:032x}.csv"
+            path.write_text("x")
+            os.utime(path, (i, i))
+        storage.prune_uploads(self.root, keep=2)
+        self.assertEqual(
+            sorted(p.name for p in self.saved()),
+            [f"solar_{i:032x}.csv" for i in (2, 3)] + [manual.name],
+        )
+
+    def test_request_log_rotates_without_losing_recent_requests(self):
+        body = {"sequence": []}
+        with patch("serving_app.request_metrics.LOG_MAX_BYTES", 1):
+            self.client.post("/predict", json=body)
+            self.client.post("/predict", json=body)
+        self.assertTrue((self.root / "requests.log.1").is_file())
+        summary = self.client.get("/metrics/summary").json()
+        self.assertEqual(summary["request_count"], 2)
+
+    def test_ready_reports_whether_a_model_is_loaded(self):
+        self.assertEqual(self.client.get("/ready").status_code, 200)
+        with patch.object(model_loader, "_model_cache", None):
+            self.assertEqual(self.client.get("/ready").status_code, 503)
+            self.assertEqual(self.client.get("/health").status_code, 200)
 
     # API 키
     def test_key_protects_writes_and_logs_but_not_dashboard(self):

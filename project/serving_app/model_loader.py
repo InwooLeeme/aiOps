@@ -10,6 +10,7 @@ from threading import RLock
 from data import weather
 from data.daily_features import ALL_FEATURES, FEATURE_COLUMNS, SEQ_LEN, SolarScaler
 
+from serving_app import registry
 from serving_app.config import DEMO_MODEL_NAME, MODEL_DIR, MODEL_NAME
 
 LOCAL_BUNDLE_DIR = MODEL_DIR / "solar-daily"
@@ -116,12 +117,7 @@ def _load_from_mlflow(model_name=MODEL_NAME, *, version=None) -> LoadedModel:
     configure_tracking()
     client = MlflowClient()
     if version is None:
-        candidates = client.get_latest_versions(model_name, ["Production"])
-        production = max(
-            (v for v in candidates if v.current_stage == "Production"),
-            key=lambda v: int(v.version),
-            default=None,
-        )
+        production = registry.production_version(client, model_name)
         if production is None:
             raise FileNotFoundError(f"{model_name}의 Production 모델이 없습니다")
         version = str(production.version)
@@ -167,15 +163,12 @@ def promote_candidate(version, incumbent, sequence) -> LoadedModel:
         if _model_cache is not incumbent:
             raise ValueError("재학습 중 서빙 모델이 변경되었습니다")
         client = MlflowClient()
-        production = client.get_latest_versions(MODEL_NAME, ["Production"])
-        versions = {
-            str(v.version) for v in production if v.current_stage == "Production"
-        }
-        if versions != {str(incumbent.registry_version)}:
+        production = registry.production_version(client, MODEL_NAME)
+        if production is None or str(production.version) != str(
+            incumbent.registry_version
+        ):
             raise ValueError("재학습 중 Production 모델이 변경되었습니다")
-        client.transition_model_version_stage(
-            MODEL_NAME, str(version), "Production", archive_existing_versions=True
-        )
+        registry.set_production(client, MODEL_NAME, str(version))
         _model_cache = replacement
     return replacement
 

@@ -4,13 +4,14 @@ import asyncio
 import logging
 import os
 from contextlib import asynccontextmanager, suppress
+from logging.handlers import RotatingFileHandler
 
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
 from serving_app import config, model_loader, scheduler
 from serving_app.auth import require_api_key
-from serving_app.config import LOG_DIR
+from serving_app.config import LOG_DIR, LOG_MAX_BYTES
 from serving_app.request_metrics import record_prediction_request
 from serving_app.routers import dashboard, data, health, logs, predict
 
@@ -22,8 +23,11 @@ os.makedirs(_LOG_DIR, exist_ok=True)
 _aiops_logger = logging.getLogger("solar_aiops")
 _aiops_logger.setLevel(logging.INFO)
 if not _aiops_logger.handlers:
-    _handler = logging.FileHandler(
-        os.path.join(_LOG_DIR, "solar_aiops.log"), encoding="utf-8"
+    _handler = RotatingFileHandler(
+        os.path.join(_LOG_DIR, "solar_aiops.log"),
+        maxBytes=LOG_MAX_BYTES,
+        backupCount=3,
+        encoding="utf-8",
     )
     _handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
     _aiops_logger.addHandler(_handler)
