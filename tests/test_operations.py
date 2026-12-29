@@ -1,0 +1,257 @@
+"""결측일 예비 모델, 운영 알림, 감시 초기화 검증."""
+
+import asyncio
+import os
+import sqlite3
+import sys
+import tempfile
+import unittest
+from contextlib import ExitStack
+from datetime import datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "project"))
+import requests
+from daily_helpers import daily_rows
+from data import weather
+from data.daily_features import SolarScaler
+from serving_app import alerts, fallback, forecasts, model_loader, scheduler
+from test_prediction_api import csv_bytes
+from test_weather_forecast import POINT
+
+
+def make_fallback():
+    count = len(fallback.features("2030-01-01", 200.0, POINT))
+    weights = [0.0] * count + [123.0]
+    return {
+        "minimum": [0.0] * count,
+        "maximum": [1.0] * count,
+        "weights": weights,
+        "drift_threshold_wape_pct": 30.0,
+    }
+
+
+class OperationsTests(unittest.TestCase):
+    def setUp(self):
+        stack = self.enterContext(ExitStack())
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.db = self.root / "forecasts.db"
+        self.rows = daily_rows(40, "2030-01-01T00:00:00")
+        self.model = model_loader.LoadedModel(
+            lambda x, training=False: [[0.5]],
+            SolarScaler().fit(self.rows),
+            "test",
+            metadata={
+                "validation_end": "2029-12-31T00:00:00",
+                "fallback": make_fallback(),
+            },
+        )
+        for context in (
+            patch.object(model_loader, "_model_cache", self.model),
+            patch("data.storage.UPLOAD_DIR", str(self.root)),
+            patch.object(weather, "LIVE_CSV", self.root / "live.csv"),
+            patch.object(alerts, "_sent", {}),
+            patch.dict(os.environ, ALERT_WEBHOOK_URL=""),
+        ):
+            stack.enter_context(context)
+        self.notify = stack.enter_context(patch.object(alerts, "notify"))
+        weather.save_live({"2030-01-20": POINT})
+
+    def at(self, *when):
+        return patch.object(forecasts, "now_kst", return_value=datetime(*when))
+
+    def store(self, rows):
+        (self.root / "solar_a.csv").write_bytes(csv_bytes(rows))
+
+    # 예비 모델
+    def test_gap_waits_for_data_then_uses_fallback_and_marks_it(self):
+        self.store([r for r in self.rows[:19] if r["timestamp"][:10] != "2030-01-10"])
+        with self.at(2030, 1, 20, 0, 40):
+            self.assertEqual(
+                scheduler.issue_forecast(self.db)["status"], "waiting_for_data"
+            )
+        with self.at(2030, 1, 20, 0, 45):
+            result = scheduler.issue_forecast(self.db)
+        self.assertEqual(result["status"], "issued")
+        self.assertEqual(result["record"]["kind"], "fallback")
+        self.assertEqual(result["record"]["predicted"], 123.0)
+        self.assertTrue(result["record"]["monitoring_eligible"])
+        self.assertIn("예비 모델", self.notify.call_args.args[1])
+
+    def test_complete_history_uses_main_model(self):
+        self.store(self.rows[:19])
+        with self.at(2030, 1, 20, 0, 50):
+            result = scheduler.issue_forecast(self.db)
+        self.assertEqual(result["record"]["kind"], "main")
+        self.notify.assert_not_called()
+
+    def test_old_model_or_stale_capacity_never_uses_fallback(self):
+        self.store(self.rows[:10])
+        with self.at(2030, 6, 20, 0, 50):
+            self.assertEqual(
+                scheduler.issue_forecast(self.db)["status"], "waiting_for_data"
+            )
+        del self.model.metadata["fallback"]
+        with self.at(2030, 1, 20, 0, 50):
+            self.assertEqual(
+                scheduler.issue_forecast(self.db)["status"], "waiting_for_data"
+            )
+
+    def test_samples_never_read_target_day_capacity(self):
+        rows = daily_rows(3, "2024-01-01T00:00:00")
+        rows[2]["capacity_mw"] = 9999.0
+        inputs = fallback.samples(rows)[-1][1]
+        expected = fallback.features("2024-01-03", 200.0, weather.lookup("2024-01-03"))
+        self.assertEqual(inputs, expected)
+
+    def test_fit_recovers_linear_relation_and_round_trips(self):
+        rows = daily_rows(400, "2021-01-01T00:00:00")
+        for row in rows:
+            row["generation_mwh"] = (
+                50.0 * weather.lookup(row["timestamp"])["forecast_radiation"]
+            )
+        data = fallback.samples(rows)
+        model = fallback.fit(data[:300], data[300:350])
+        self.assertLess(model.rmse(data[350:]), 5)
+        restored = fallback.FallbackModel.from_metadata({"fallback": model.to_dict()})
+        self.assertEqual(restored.rmse(data), model.rmse(data))
+        self.assertIsNone(fallback.FallbackModel.from_metadata({}))
+
+    # 기존 DB와 감시 초기화
+    def test_existing_database_gains_kind_without_losing_rows(self):
+        connection = sqlite3.connect(self.db)
+        connection.execute("""CREATE TABLE forecasts (
+            prediction_id TEXT PRIMARY KEY, model_version TEXT NOT NULL,
+            target_timestamp TEXT NOT NULL, input_end_timestamp TEXT NOT NULL,
+            issued_at TEXT NOT NULL, predicted REAL NOT NULL,
+            monitoring_eligible INTEGER NOT NULL, exclusion_reason TEXT,
+            forecast_context TEXT NOT NULL, actual REAL,
+            UNIQUE(model_version, target_timestamp))""")
+        connection.execute(
+            "INSERT INTO forecasts VALUES ('a','test','2030-01-01T00:00:00',"
+            "'2029-12-31T00:00:00','x',1,1,NULL,'current',NULL)"
+        )
+        connection.commit()
+        connection.close()
+        for _ in range(2):
+            with forecasts.database(self.db) as db:
+                rows = db.execute("SELECT kind FROM forecasts").fetchall()
+            self.assertEqual([r["kind"] for r in rows], ["main"])
+
+    def seed(self, start, days):
+        for i in range(days):
+            target = start + timedelta(days=i)
+            context = forecasts.forecast_context(
+                (target - timedelta(days=1)).isoformat(),
+                now=target + timedelta(minutes=5),
+            )
+            forecasts.save_prediction(self.db, context, 1.0, self.model)
+
+    def test_rollback_reset_ignores_forecasts_issued_before_it(self):
+        self.seed(datetime(2030, 1, 1), 14)
+        with forecasts.database(self.db) as db:
+            db.execute("UPDATE forecasts SET actual=1")
+            self.assertEqual(len(forecasts.monitoring_records(db, "test")), 14)
+        with self.at(2030, 1, 14, 12):
+            forecasts.reset_monitoring(self.db, "test")
+        self.seed(datetime(2030, 1, 15), 1)
+        with forecasts.database(self.db) as db:
+            db.execute("UPDATE forecasts SET actual=1")
+            records = forecasts.monitoring_records(db, "test")
+        self.assertEqual([r["timestamp"][:10] for r in records], ["2030-01-15"])
+
+    # 알림
+    def test_overdue_actuals_are_reported(self):
+        self.seed(datetime(2030, 1, 1), 2)
+        with self.at(2030, 1, 4, 12):
+            scheduler.check_overdue(self.db)
+            self.notify.assert_not_called()
+        with self.at(2030, 1, 6, 12):
+            scheduler.check_overdue(self.db)
+        self.assertIn("2건", self.notify.call_args.args[1])
+
+    def test_missed_forecast_is_reported_after_the_hour(self):
+        times = [datetime(2030, 1, 20, 0, 57), datetime(2030, 1, 20, 1, 2)]
+        clock = SimpleNamespace(now=times[0])
+
+        async def advance(_):
+            if clock.now == times[1]:
+                raise asyncio.CancelledError
+            clock.now = times[1]
+
+        with (
+            patch.object(forecasts, "now_kst", side_effect=lambda: clock.now),
+            patch.object(
+                scheduler,
+                "issue_forecast",
+                side_effect=[
+                    {"status": "waiting_for_weather"},
+                    {"status": "outside_window"},
+                ],
+            ),
+            patch.object(scheduler.asyncio, "sleep", advance),
+            self.assertRaises(asyncio.CancelledError),
+        ):
+            asyncio.run(scheduler.run(self.db))
+        self.assertIn("발행하지 못했습니다", self.notify.call_args.args[1])
+
+    def test_evaluation_message_only_for_actionable_degradation(self):
+        def message(status, training=None):
+            return forecasts.evaluation_message(
+                {
+                    "model_version": "1",
+                    "cutoff_timestamp": "2030-01-20T00:00:00",
+                    "check": {
+                        "status": status,
+                        "wape_pct": 40.0,
+                        "retraining": training,
+                    },
+                }
+            )
+
+        self.assertIsNone(message("ok"))
+        self.assertIsNone(message("performance_degraded", {"status": "cooldown"}))
+        promoted = {"status": "promoted", "served_model_version": "2"}
+        self.assertIn("v2로 교체", message("performance_degraded", promoted))
+        blocked = {"status": "blocked", "reason": "자료 부족"}
+        self.assertIn("자료 부족", message("performance_degraded", blocked))
+
+
+class AlertDeliveryTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(alerts, "_sent", {}))
+
+    def test_same_alert_is_sent_once_a_day(self):
+        with (
+            patch.dict(os.environ, ALERT_WEBHOOK_URL="https://hooks.example/x"),
+            patch.object(alerts.threading, "Thread") as thread,
+            self.assertLogs("solar_aiops", "WARNING"),
+        ):
+            alerts.notify("a", "첫 알림")
+            alerts.notify("a", "첫 알림")
+            alerts.notify("b", "다른 알림")
+        self.assertEqual(thread.call_count, 2)
+
+    def test_failure_never_raises_or_leaks_the_webhook_address(self):
+        secret = "https://hooks.example/secret-token"
+        with (
+            patch.dict(os.environ, ALERT_WEBHOOK_URL=secret),
+            patch.object(
+                requests, "post", side_effect=requests.ConnectionError(secret)
+            ),
+            self.assertLogs("solar_aiops", "ERROR") as logs,
+        ):
+            self.assertFalse(alerts.send("문제"))
+        self.assertNotIn("secret-token", "".join(logs.output))
+        with (
+            patch.dict(os.environ, ALERT_WEBHOOK_URL=secret),
+            patch.object(requests, "post", return_value=Mock()) as post,
+        ):
+            self.assertTrue(alerts.send("문제"))
+        self.assertIn("문제", post.call_args.kwargs["json"]["text"])
+
+
+if __name__ == "__main__":
+    unittest.main()

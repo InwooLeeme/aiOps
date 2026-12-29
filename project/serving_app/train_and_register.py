@@ -21,7 +21,7 @@ from data.daily_features import (
     sample_windows,
 )
 
-from serving_app import registry
+from serving_app import fallback, registry
 from serving_app.config import (
     BASE_EPOCHS,
     FINE_TUNE_EPOCHS,
@@ -226,6 +226,41 @@ def _fit(model, scaler, train, validation, epochs):
     )
 
 
+def _fallback_metadata(model, threshold, validation) -> dict:
+    return {
+        **model.to_dict(),
+        "drift_threshold_wape_pct": threshold,
+        "validation_rmse": model.rmse(validation) if validation else None,
+    }
+
+
+def _train_fallback(rows) -> dict:
+    data = fallback.samples(rows)
+    train = [s for s in data if s[0] < "2023-01-01"]
+    selection = [s for s in data if "2023-01-01" <= s[0] < "2023-07-01"]
+    validation = [s for s in data if "2023-07-01" <= s[0] < "2024-01-01"]
+    model = fallback.fit(train, selection)
+    threshold = calibrate_wape_threshold(model.records(selection + validation))
+    return _fallback_metadata(model, threshold, validation)
+
+
+def _refit_fallback(rows, incumbent, selection_cutoff, cutoff) -> dict | None:
+    """최근 자료로 다시 적합하되 선택 구간에서 기존보다 나을 때만 바꾼다."""
+    current = fallback.FallbackModel.from_metadata(incumbent.metadata)
+    if current is None:
+        return None
+    data = fallback.samples(rows)
+    train = [s for s in data if s[0] < selection_cutoff]
+    selection = [s for s in data if selection_cutoff <= s[0] < cutoff]
+    validation = [s for s in data if s[0] >= cutoff]
+    if not train or not selection:
+        return incumbent.metadata["fallback"]
+    refitted = fallback.fit(train, selection, scale_from=current)
+    chosen = min((current, refitted), key=lambda model: model.rmse(selection))
+    threshold = incumbent.metadata["fallback"].get("drift_threshold_wape_pct")
+    return _fallback_metadata(chosen, threshold, validation)
+
+
 def _metadata(train, validation, metrics, epochs, mode, wape_threshold, scaler):
     return {
         "training_end": train["timestamps"][-1],
@@ -348,6 +383,7 @@ def _train(rows, epochs):
         residual_alpha=alpha,
         selection_candidates=candidates,
     )
+    metadata["fallback"] = _train_fallback(rows)
     metadata["architecture"] = model.name
     metadata["selection_start"] = selection["timestamps"][0]
     metadata["selection_end"] = selection["timestamps"][-1]
@@ -580,6 +616,7 @@ def fine_tune(
         residual_alpha=selected_alpha,
         selection_candidates=selection_candidates,
         candidate_selection_rule="minimum selection RMSE; final gate excluded",
+        fallback=_refit_fallback(ordered, incumbent, selection_cutoff, cutoff),
     )
     metadata.update(metadata_extra or {})
     return _log_and_register(

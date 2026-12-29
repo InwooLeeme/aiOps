@@ -80,3 +80,8 @@ class SimulationRequest(BaseModel):
     @classmethod
     def timestamp_is_daily(cls, value):
         return parse_timestamp(value).isoformat()
+
+
+class RollbackRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: str = Field(pattern=r"^[1-9][0-9]{0,8}$")
