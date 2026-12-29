@@ -163,6 +163,8 @@ def evaluate_batch(
     if strict and (
         len(records) != WINDOW_SIZE
         or records[0]["timestamp"] != start_timestamp
+        or parse_timestamp(records[-1]["timestamp"]) - parse_timestamp(start_timestamp)
+        != timedelta(days=WINDOW_SIZE - 1)
         or not assess_drift(records, **rule)["ready"]
     ):
         raise HTTPException(

@@ -11,7 +11,7 @@ from datetime import datetime, timedelta
 
 from data.daily_features import KST, parse_timestamp
 
-from serving_app import config
+from serving_app import alerts, config
 from serving_app.monitoring.drift_detector import assess_drift, drift_rule
 
 
@@ -56,6 +56,21 @@ def database(path):
                 monitoring_eligible INTEGER NOT NULL, exclusion_reason TEXT,
                 forecast_context TEXT NOT NULL, actual REAL,
                 UNIQUE(model_version, target_timestamp))""")
+            columns = {
+                r["name"] for r in connection.execute("PRAGMA table_info(forecasts)")
+            }
+            if "kind" not in columns:
+                try:
+                    connection.execute(
+                        "ALTER TABLE forecasts "
+                        "ADD COLUMN kind TEXT NOT NULL DEFAULT 'main'"
+                    )
+                except sqlite3.OperationalError as exc:
+                    # 동시에 연 다른 연결이 먼저 추가했을 수 있다.
+                    if "duplicate column" not in str(exc):
+                        raise
+            connection.execute("""CREATE TABLE IF NOT EXISTS monitoring_resets (
+                model_version TEXT PRIMARY KEY, since TEXT NOT NULL)""")
             connection.execute("""CREATE TABLE IF NOT EXISTS monitoring_runs (
                 model_version TEXT NOT NULL, cutoff TEXT NOT NULL, result TEXT NOT NULL,
                 PRIMARY KEY(model_version, cutoff))""")
@@ -64,7 +79,7 @@ def database(path):
         connection.close()
 
 
-def save_prediction(path, context, predicted, model):
+def save_prediction(path, context, predicted, model, *, kind="main"):
     identity = str(model.registry_version or model.version)
     boundaries = [
         parse_timestamp(value)
@@ -83,7 +98,10 @@ def save_prediction(path, context, predicted, model):
     identifier = uuid.uuid4().hex
     with database(path) as db:
         db.execute(
-            "INSERT OR IGNORE INTO forecasts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+            "INSERT OR IGNORE INTO forecasts (prediction_id, model_version, "
+            "target_timestamp, input_end_timestamp, issued_at, predicted, "
+            "monitoring_eligible, exclusion_reason, forecast_context, kind) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 identifier,
                 identity,
@@ -94,6 +112,7 @@ def save_prediction(path, context, predicted, model):
                 reason is None,
                 reason,
                 context["forecast_context"],
+                kind,
             ),
         )
         record = dict(
@@ -105,21 +124,43 @@ def save_prediction(path, context, predicted, model):
     return record
 
 
+def reset_monitoring(path, version):
+    """되돌린 모델을 예전 오차로 바로 다시 평가하지 않도록 지금부터 새로 센다."""
+    with database(path) as db:
+        db.execute(
+            "INSERT OR REPLACE INTO monitoring_resets VALUES (?, ?)",
+            (str(version), now_kst().replace(tzinfo=KST).isoformat()),
+        )
+
+
+def overdue_actuals(path, *, days):
+    """대상일이 끝난 지 days일이 넘었는데 실제값이 없는 예측 수와 가장 오래된 날짜."""
+    limit = (now_kst() - timedelta(days=days + 1)).isoformat()
+    with database(path) as db:
+        row = db.execute(
+            "SELECT COUNT(*), MIN(target_timestamp) FROM forecasts "
+            "WHERE monitoring_eligible=1 AND actual IS NULL AND target_timestamp<?",
+            (limit,),
+        ).fetchone()
+    return row[0], row[1]
+
+
 def monitoring_records(db, version):
     return [
         dict(r)
         for r in db.execute(
-            "SELECT target_timestamp AS timestamp, predicted, actual, model_version "
-            "FROM forecasts WHERE model_version=? AND monitoring_eligible=1 "
-            "AND actual IS NOT NULL ORDER BY target_timestamp DESC LIMIT 14",
-            (version,),
+            "SELECT target_timestamp AS timestamp, predicted, actual, model_version, "
+            "kind FROM forecasts WHERE model_version=? AND monitoring_eligible=1 "
+            "AND actual IS NOT NULL AND issued_at > COALESCE("
+            "(SELECT since FROM monitoring_resets WHERE model_version=?), '') "
+            "ORDER BY target_timestamp DESC LIMIT 14",
+            (version, version),
         )
     ][::-1]
 
 
 def summary(path, model):
     version = str(model.registry_version or model.version) if model else None
-    rule = drift_rule(model.metadata if model else None)
     with database(path) as db:
         records = [
             dict(r)
@@ -128,6 +169,7 @@ def summary(path, model):
             )
         ]
         monitored = monitoring_records(db, version)
+        rule = drift_rule(model.metadata if model else None, monitored)
         last = db.execute(
             "SELECT result FROM monitoring_runs ORDER BY rowid DESC LIMIT 1"
         ).fetchone()
@@ -172,6 +214,27 @@ def cooldown_reason(db, version, cutoff):
     return None
 
 
+def evaluation_message(result) -> str | None:
+    """성능 저하를 감지했을 때의 알림 문구. 정상이거나 대기 기간이면 None."""
+    check = result["check"]
+    trained = check.get("retraining") or {}
+    if check["status"] != "performance_degraded" or trained.get("status") == "cooldown":
+        return None
+    outcome = {
+        "promoted": f"새 모델 v{trained.get('served_model_version')}로 교체했습니다",
+        "gate_rejected": "재학습 후보가 검증을 통과하지 못해 기존 모델을 유지합니다",
+    }.get(
+        trained.get("status"),
+        f"재학습하지 못했습니다: {trained.get('reason') or '서버 로그를 확인하세요'}",
+    )
+    score = check.get("wape_pct")
+    wape = "계산 불가" if score is None else f"{score:.1f}%"
+    return (
+        f"{result['cutoff_timestamp'][:10]}까지 성능 저하 감지"
+        f"(모델 v{result['model_version']}, WAPE {wape}). {outcome}"
+    )
+
+
 def _evaluate(path, records, rows, model, cutoff, rule, skip_reason):
     """예약한 평가를 실행하고 결과를 저장한다. 호출자가 공용 잠금을 보유한다."""
     from serving_app.monitoring.retrain_trigger import check_and_trigger
@@ -206,6 +269,8 @@ def _evaluate(path, records, rows, model, cutoff, rule, skip_reason):
                 cutoff,
             ),
         )
+    if message := evaluation_message(result):
+        alerts.notify(f"evaluation:{version}:{cutoff}", message)
     return result
 
 
@@ -246,7 +311,7 @@ def reconcile(path, rows, *, background=False):
         with database(path) as db:
             db.execute("BEGIN IMMEDIATE")
             records = monitoring_records(db, version)
-            rule = drift_rule(model.metadata)
+            rule = drift_rule(model.metadata, records)
             check = assess_drift(records, **rule)
             if not check["ready"]:
                 return {"matched": matched, "status": "waiting", "monitoring": check}

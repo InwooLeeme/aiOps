@@ -47,7 +47,7 @@ function renderGate(trained) {
 }
 function renderMonitoringSummary(check) {
   const label=check.status === "threshold_unavailable" ? "기준 확인 필요" : !check.count ? "관측 대기" : !check.ready ? "관측 누적 중" : check.status === "performance_degraded" ? "성능 저하" : "정상 범위";
-  $("observation-count").textContent=`${number(check.count)} / 14일`;
+  $("observation-count").textContent=`${number(check.count)} / 14건`;
   $("monitor-state").textContent=label;
   $("monitor-state").className=`metric-sub ${check.status === "performance_degraded" || check.status === "threshold_unavailable" ? "status-warn" : check.ready ? "status-ok" : ""}`;
 }
@@ -74,7 +74,7 @@ async function loadForecasts() {
   renderMonitoringSummary(check);
   $("kpi-drift").textContent=check.rmse === null ? "관측 대기" : energy(check.rmse);
   $("operating-wape").textContent=`WAPE ${check.count ? wapeText(check.wape_pct) : "관측 대기"}`;
-  $("drift-caption").textContent=`현재 모델 · ${check.count}/14일 · ${check.ready ? "평가 가능" : "관측 누적 중"}`;
+  $("drift-caption").textContent=`현재 모델 · ${check.count}/14건 · ${check.ready ? "평가 가능" : "관측 누적 중"}`;
   const last=data.last_evaluation;
   if(last?.check && (!state.lastRun || last.completed_at >= state.lastRun.ts)){
     state.lastRun={kind:"observation",check:last.check,retraining:last.check.retraining,ts:last.completed_at};renderPipeline();renderGate(last.check.retraining);
@@ -151,7 +151,7 @@ async function loadSystem() {
     ["입력 관측 기간",`${data.seq_len}일`],["입력 피처",`${data.n_features}개${data.uses_forecast ? " · 대상일 예보 포함" : ""}`],["예측 단위",data.unit],["예측 대상",`다음 ${data.horizon_days}일 총발전량`],["기준 모델 RMSE",energy(data.rmse_gate)],["성능 평가 기간",`${data.window_size}일`],
     ["성능 저하 임계값",thresholdText(data.drift_threshold,data.drift_metric)],["BASE EPOCHS",data.base_epochs],
     ["FINE-TUNE EPOCHS",data.fine_tune_epochs],["FINE-TUNE LR",data.fine_tune_lr],
-    ["매일 자동 예측",data.auto_forecast ? "사용" : "사용 안 함"],["MODEL_SOURCE",data.model_source],["LOADING_MODE",data.loading_mode]
+    ["매일 자동 예측",data.auto_forecast ? "사용" : "사용 안 함"],["결측일 예비 모델",data.fallback_ready ? "준비됨" : "없음"],["문제 알림",data.alerts_enabled ? "사용" : "사용 안 함"],["MODEL_SOURCE",data.model_source],["LOADING_MODE",data.loading_mode]
   ].map(([label,value]) => stat(label,value)).join("");
 }
 async function loadDataset(fillExample=false) {
@@ -221,7 +221,7 @@ async function loadModels() {
   $("registry-message").textContent = data.message ?? ""; $("registry-message").hidden = !data.message;
   $("kpi-rmse").textContent = energy(current?.rmse);
   $("spark-rmse").replaceChildren();
-  $("model-history").innerHTML = data.versions.length ? data.versions.map((v)=>`<tr><td><strong>v${escapeHtml(v.version)}</strong></td><td>${escapeHtml(registeredTime(v.created_at))}</td><td>${pill(modeLabel(v.mode))}<br><small>${v.simulation ? "시연 데이터" : "학습 데이터"}</small></td><td class="period-cell">${escapeHtml(validationPeriod(v))}</td><td>${energy(v.rmse)}<br><small>WAPE ${wapeText(v.wape_pct,v.wape_recorded ?? false)}</small></td><td>${escapeHtml(comparisonText(v))}</td><td>${pill(v.stage,v.stage === "Production" ? "ok" : "neutral",v.stage === "Production")}</td></tr>`).join("") : '<tr><td colspan="7" class="table-empty">등록된 모델 버전이 없습니다.</td></tr>';
+  $("model-history").innerHTML = data.versions.length ? data.versions.map((v)=>`<tr><td><strong>v${escapeHtml(v.version)}</strong></td><td>${escapeHtml(registeredTime(v.created_at))}</td><td>${pill(modeLabel(v.mode))}<br><small>${v.simulation ? "시연 데이터" : "학습 데이터"}</small></td><td class="period-cell">${escapeHtml(validationPeriod(v))}</td><td>${energy(v.rmse)}<br><small>WAPE ${wapeText(v.wape_pct,v.wape_recorded ?? false)}</small></td><td>${escapeHtml(comparisonText(v))}</td><td>${pill(v.stage,v.stage === "Production" ? "ok" : "neutral",v.stage === "Production")}${v.stage === "Archived" && !v.simulation && data.source === "mlflow" ? `<br><button class="btn secondary" data-rollback="${escapeHtml(v.version)}">되돌리기</button>` : ""}</td></tr>`).join("") : '<tr><td colspan="7" class="table-empty">등록된 모델 버전이 없습니다.</td></tr>';
 }
 async function loadEvents() {
   const events = await api("/events/recent");
@@ -258,6 +258,15 @@ function renderPipeline() {
 }
 function setBusy(value) {
   state.busy=value; document.querySelectorAll(".inference-action").forEach((button)=>{button.disabled=value;});
+}
+async function rollback(version) {
+  if(!confirm(`운영 모델을 v${version}로 되돌릴까요? 성능 감시는 새 예측부터 다시 셉니다.`))return;
+  try {
+    const data=await api("/models/rollback",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({version})});
+    $("registry-message").textContent=`운영 모델을 v${data.served_model_version}로 되돌렸습니다.`;
+  } catch(e) {$("registry-message").textContent=`되돌리기 실패: ${e.message}`;$("registry-message").hidden=false;return;}
+  const message=$("registry-message").textContent;await refreshDashboard();
+  $("registry-message").textContent=message;$("registry-message").hidden=false;
 }
 async function refreshDashboard() {
   if(state.refreshing) return;
@@ -452,6 +461,7 @@ async function init() {
     loadMetrics().catch((e)=>displayError(e,"connection-error"));
   }));
   onClick("refresh-models",refreshDashboard);onClick("refresh-metrics",loadMetrics);onClick("refresh-datasets",()=>loadDataset());onClick("refresh-system",loadSystem);onClick("save-api-key",saveApiKey);
+  $("model-history").addEventListener("click",(e)=>{const button=e.target.closest("[data-rollback]");if(button)rollback(button.dataset.rollback);});
   onClick("regenerate-example",()=>loadDataset(true));onClick("run-prediction",predict);onClick("upload-file",upload);
   onClick("send-normal",()=>sendSimulation("normal"));onClick("send-drift",()=>sendSimulation("drift"));
   const initialized=await Promise.allSettled([loadSystem(),loadDataset(true)]);

@@ -4,24 +4,34 @@ import json
 import math
 import os
 import re
+import time
 from collections import deque
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
-from data.daily_features import FEATURE_COLUMNS, SEQ_LEN
-from fastapi import APIRouter, Request
+from data.daily_features import FEATURE_COLUMNS, SEQ_LEN, load_rows, sample_windows
+from data.storage import SAMPLE_CSV
+from fastapi import APIRouter, HTTPException, Request
 from mlflow.tracking import MlflowClient
 from sqlalchemy.engine import make_url
 
-from serving_app import config, model_loader, registry, scheduler
+from serving_app import (
+    alerts,
+    config,
+    forecasts,
+    model_loader,
+    registry,
+    scheduler,
+)
 from serving_app.monitoring.drift_detector import (
     WINDOW_SIZE,
     assess_drift,
     drift_rule,
 )
 from serving_app.request_metrics import log_path, summarize
-from serving_app.routers.predict import recent_predictions
+from serving_app.routers.predict import _replay_lock, recent_predictions
+from serving_app.schemas import RollbackRequest
 
 router = APIRouter()
 
@@ -64,6 +74,8 @@ def system_info():
         "fine_tune_lr": config.FINE_TUNE_LR,
         "api_key_required": bool(os.getenv("API_KEY")),
         "auto_forecast": scheduler.enabled(),
+        "alerts_enabled": alerts.enabled(),
+        "fallback_ready": bool(metadata.get("fallback")),
         "model_source": os.getenv("MODEL_SOURCE", "local"),
         "loading_mode": os.getenv("LOADING_MODE", "lazy"),
     }
@@ -187,6 +199,31 @@ def models_overview():
 
         logging.getLogger(__name__).exception("MLflow 대시보드 조회 실패")
     return result
+
+
+@router.post("/models/rollback")
+def rollback(req: RollbackRequest, request: Request):
+    """예전에 운영했던 버전으로 되돌린다. 재학습이나 시연 중에는 실행하지 않는다."""
+    if os.getenv("MODEL_SOURCE", "local").lower() != "mlflow":
+        raise HTTPException(422, "되돌리기는 MODEL_SOURCE=mlflow에서 실행하세요")
+    if not _replay_lock.acquire(blocking=False):
+        raise HTTPException(409, "재학습 또는 시연이 진행 중입니다")
+    try:
+        # 업로드 자료 상태와 관계없이 확인할 수 있도록 기본 샘플로 추론해 본다.
+        window, _ = next(sample_windows(load_rows(SAMPLE_CSV)))
+        try:
+            loaded = model_loader.rollback(req.version, window)
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+        forecasts.reset_monitoring(forecasts.db_path(request), loaded.registry_version)
+        recent_predictions.clear()
+    finally:
+        _replay_lock.release()
+    alerts.notify(
+        f"rollback:{loaded.registry_version}:{time.time()}",
+        f"운영 모델을 v{loaded.registry_version}로 되돌렸습니다",
+    )
+    return {"served_model_version": loaded.registry_version}
 
 
 @router.get("/events/recent")
