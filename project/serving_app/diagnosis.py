@@ -28,7 +28,7 @@ WEATHER_COLUMNS = (
 RETRAIN, HOLD, CHECK_DATA = "retrain", "hold", "check_data"
 
 
-def _measure(weights, fallback, days, rows, scope) -> dict | None:
+def _measure(weights, fallback, days, rows, scope, lookup=None) -> dict | None:
     """days는 (관측 행, 실제 발전량). 발전 수준과 예보 차이를 %로 계산한다."""
     expected = expected_generation(weights, [row for row, _ in days], scope)
     total = float(expected.sum())
@@ -38,7 +38,7 @@ def _measure(weights, fallback, days, rows, scope) -> dict | None:
     planned = []
     for row, _ in days:
         capacity = latest_capacity(rows, row["timestamp"]) or row["capacity_mw"]
-        forecast = fallback.forecast(row["timestamp"])
+        forecast = (lookup or fallback.forecast)(row["timestamp"])
         planned.append(
             fallback.predict(row["timestamp"], capacity, forecast) if forecast else None
         )
@@ -59,11 +59,14 @@ def fit(
     train_end: str,
     limit_end: str,
     scope: CapacityScope = NO_SCOPE,
+    limit_start: str | None = None,
+    lookup=None,
 ):
-    """train_end 전으로 기준을 적합하고 [train_end, limit_end)로 정상 범위를 정한다."""
+    """train_end 전으로 기준을, [limit_start, limit_end)로 정상 범위를 정한다."""
     usable = [r for r in rows if complete_point(r)]
     train = [r for r in usable if r["timestamp"] < train_end]
-    normal = [r for r in usable if train_end <= r["timestamp"] < limit_end]
+    limit_start = limit_start or train_end
+    normal = [r for r in usable if limit_start <= r["timestamp"] < limit_end]
     if not train or len(normal) < WINDOW:
         return None
     weights = fit_weights(train, scope)
@@ -74,7 +77,12 @@ def fit(
         if (last - first).days >= MAX_SPAN_DAYS:
             continue
         measured = _measure(
-            weights, fallback, [(r, r["generation_mwh"]) for r in window], rows, scope
+            weights,
+            fallback,
+            [(r, r["generation_mwh"]) for r in window],
+            rows,
+            scope,
+            lookup,
         )
         if measured:
             levels.append(measured["generation_level_pct"])
@@ -139,7 +147,12 @@ def diagnose(records: list[dict], rows: list[dict], metadata: dict) -> dict | No
         )
     evidence.update(measured)
     level, gap = measured["generation_level_pct"], measured["forecast_gap_pct"]
-    if level < reference["level_low_pct"] and bias > 0:
+    # 둘 다 정상 범위를 벗어나면 한계 대비 더 크게 벗어난 쪽을 원인으로 본다.
+    gap_excess = (gap or 0) / reference["forecast_gap_limit_pct"]
+    limit = reference["level_low_pct"] if level < 0 else reference["level_high_pct"]
+    level_excess = level / limit if limit * level > 0 else 0
+    forecast_first = gap_excess > max(1, level_excess)
+    if level < reference["level_low_pct"] and bias > 0 and not forecast_first:
         return _result(
             "generation_shortfall",
             RETRAIN,
@@ -147,7 +160,7 @@ def diagnose(records: list[dict], rows: list[dict], metadata: dict) -> dict | No
             "출력 제한이나 설비 문제가 의심되니 운영 기록을 확인하세요",
             evidence,
         )
-    if level > reference["level_high_pct"] and bias < 0:
+    if level > reference["level_high_pct"] and bias < 0 and not forecast_first:
         return _result(
             "generation_surplus",
             RETRAIN,
@@ -159,11 +172,12 @@ def diagnose(records: list[dict], rows: list[dict], metadata: dict) -> dict | No
         return _result(
             "forecast_error",
             HOLD,
-            f"발전 수준은 정상이고 예보가 실제 날씨와 {gap:.0f}% 어긋났습니다. "
+            f"예보로 계산한 발전량이 실제 날씨 기준과 {gap:.0f}% 어긋났습니다. "
             "재학습으로 해결되지 않아 기다립니다",
             evidence,
         )
-    if share > MAX_FALLBACK_SHARE:
+    # 지역 모델은 결측일에도 같은 모델이라 예비 예측 비율이 원인이 되지 않는다.
+    if share > MAX_FALLBACK_SHARE and metadata.get("model_type") != "regional":
         return _result(
             "data_gap",
             CHECK_DATA,

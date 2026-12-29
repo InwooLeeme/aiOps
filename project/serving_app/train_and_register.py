@@ -22,7 +22,7 @@ from data.daily_features import (
     sample_windows,
 )
 
-from serving_app import diagnosis, fallback, reference, registry
+from serving_app import diagnosis, fallback, reference, regional, registry
 from serving_app.config import (
     BASE_EPOCHS,
     FINE_TUNE_EPOCHS,
@@ -193,6 +193,39 @@ def _evaluate(model, partition, scaler):
     return result
 
 
+def _evaluate_regional(model, data: dict) -> dict:
+    """지역 모델과 기준 예측을 같은 날짜에서 평가한다."""
+    predicted = {
+        "model": model.predict_many(data["samples"]),
+        "persistence": data["persistence"],
+        "weekly_mean": data["weekly_mean"],
+    }
+    return {
+        name: evaluate_predictions(data["y"], values, data["timestamps"])
+        for name, values in predicted.items()
+    }
+
+
+def _regional_partitions(rows, model, prepared) -> dict:
+    """Ridge·LSTM 후보와 같은 날짜, 같은 기준 예측을 쓰는 지역 모델 평가 자료."""
+    samples = {
+        s.timestamp: s
+        for s in fallback.samples(rows, model.reference, model.version, model.scope)
+    }
+    result = {}
+    for name in ("selection", "validation", "test"):
+        partition = prepared[name]
+        data = {
+            key: list(partition[key])
+            for key in ("timestamps", "y", "persistence", "weekly_mean")
+        }
+        data["samples"] = [samples.get(stamp) for stamp in data["timestamps"]]
+        if None in data["samples"]:
+            return {}  # 같은 날짜로 비교할 수 없으면 후보에서 제외한다.
+        result[name] = data
+    return result
+
+
 def _wape_threshold(model, scaler, *partitions):
     """가중치 학습에 쓰지 않은 구간들을 이어 14일 WAPE 감지 기준을 정한다."""
     records = [
@@ -255,6 +288,18 @@ def _train_fallback(rows, version=fallback.VERSION) -> dict:
     return _fallback_metadata(model, threshold, validation)
 
 
+def _day_ahead_threshold(model, rows) -> float | None:
+    """실제 운영과 가까운 하루 전 예보로 2024년 14건 구간의 WAPE 기준을 정한다."""
+    data = fallback.samples(
+        rows,
+        model.reference,
+        model.version,
+        model.scope,
+        lookup=weather.lookup_day_ahead,
+    )
+    return calibrate_wape_threshold(model.records(data))
+
+
 def _refit_fallback(rows, incumbent, selection_cutoff, cutoff) -> dict | None:
     """최근 자료로 다시 적합하되 선택 구간에서 기존보다 나을 때만 바꾼다."""
     current = fallback.FallbackModel.from_metadata(incumbent.metadata)
@@ -292,6 +337,7 @@ def _metadata(train, validation, metrics, epochs, mode, wape_threshold, scaler):
         ),
         "threshold_rule": (
             f"p{THRESHOLD_PERCENTILE} of rolling 14-day WAPE on held-out periods; "
+            "regional models use 2024 day-ahead forecasts; "
             "fine-tuned models inherit it; falls back to 1.5 * validation RMSE"
         ),
         "feature_columns": scaler.features,
@@ -375,7 +421,26 @@ def _train(rows, epochs):
     model, selected, alpha, candidates = select_daily_candidate(
         model, prepared["scaler"], prepared["train"], selection
     )
-    validation = _evaluate(model, prepared["validation"], prepared["scaler"])
+    fallback_metadata = _train_fallback(rows)
+    regional_model = fallback.FallbackModel.from_metadata(
+        {"fallback": fallback_metadata}
+    )
+    day_ahead = _day_ahead_threshold(regional_model, rows)
+    if day_ahead is not None:
+        fallback_metadata["drift_threshold_wape_pct"] = day_ahead
+    regional_data = _regional_partitions(rows, regional_model, prepared)
+    use_regional = False
+    if regional_data:
+        score = _evaluate_regional(regional_model, regional_data["selection"])["model"]
+        use_regional = score["rmse"] < candidates[selected]["rmse"]
+        candidates = {**candidates, regional.MODEL_TYPE: score}
+
+    def evaluate(name):
+        if use_regional:
+            return _evaluate_regional(regional_model, regional_data[name])
+        return _evaluate(model, prepared[name], prepared["scaler"])
+
+    validation = evaluate("validation")
     promoted = passes_gate(
         validation["model"]["rmse"],
         {k: validation[k]["rmse"] for k in ("persistence", "weekly_mean")},
@@ -383,7 +448,7 @@ def _train(rows, epochs):
     # Test is only reported after fitting and the validation-only gate decision.
     metrics = {
         "validation": validation,
-        "test": _evaluate(model, prepared["test"], prepared["scaler"]),
+        "test": evaluate("test"),
     }
     metadata = _metadata(
         prepared["train"],
@@ -391,7 +456,11 @@ def _train(rows, epochs):
         metrics,
         epochs,
         "scratch",
-        _wape_threshold(model, prepared["scaler"], selection, prepared["validation"]),
+        fallback_metadata["drift_threshold_wape_pct"]
+        if use_regional
+        else _wape_threshold(
+            model, prepared["scaler"], selection, prepared["validation"]
+        ),
         prepared["scaler"],
     )
     metadata.update(
@@ -399,17 +468,44 @@ def _train(rows, epochs):
         residual_alpha=alpha,
         selection_candidates=candidates,
     )
-    metadata["fallback"] = _train_fallback(rows)
+    metadata["fallback"] = fallback_metadata
+    prepared["example"] = prepared["train"]["X"][:1]
+    if use_regional:
+        model = regional.to_keras(regional_model)
+        first = regional_data["selection"]["samples"][0]
+        prepared["example"] = np.asarray([first.inputs], dtype="float32")
+        metadata.update(
+            model_type=regional.MODEL_TYPE,
+            selected_candidate=regional.MODEL_TYPE,
+            residual_alpha=None,
+        )
     metadata["diagnosis"] = diagnosis.fit(
         rows,
-        # 기본 모델이 쓰는 것과 같은 한 지점 예보로 예보 오차를 판단한다.
+        # 기본 모델이 쓰는 것과 같은 지점의 예보로 예보 오차를 판단한다.
         fallback.FallbackModel.from_metadata(
-            {"fallback": _train_fallback(rows, version=2)}
+            {
+                "fallback": fallback_metadata
+                if use_regional
+                else _train_fallback(rows, version=2)
+            }
         ),
         "2023-01-01",
         "2024-01-01",
         capacity.configured(),
     )
+    if use_regional and day_ahead is not None:
+        metadata["diagnosis"] = (
+            diagnosis.fit(
+                rows,
+                regional_model,
+                "2023-01-01",
+                "2025-01-01",
+                capacity.configured(),
+                limit_start="2024-01-01",
+                lookup=weather.lookup_day_ahead,
+            )
+            or metadata["diagnosis"]
+        )
     metadata["architecture"] = model.name
     metadata["selection_start"] = selection["timestamps"][0]
     metadata["selection_end"] = selection["timestamps"][-1]
@@ -544,7 +640,85 @@ def train_and_register(
         prepared["scaler"],
         metadata,
         passed,
-        prepared["train"]["X"][:1],
+        prepared.get("example", prepared["train"]["X"][:1]),
+        promote=promote,
+    )
+
+
+def _refit_regional(
+    rows, end, *, incumbent, model_name, metadata_extra, promote
+) -> dict:
+    """지역 모델을 최근 자료로 다시 적합한다. 연속 관측이 없어도 할 수 있다."""
+    current = fallback.FallbackModel.from_metadata(incumbent.metadata)
+    data = regional.with_baselines(
+        fallback.samples(rows, current.reference, current.version, current.scope), rows
+    )
+    oldest = (end - timedelta(days=VALIDATION_SPAN_DAYS - 1)).isoformat()
+    gate = [stamp for stamp in data["timestamps"] if stamp >= oldest][-VALIDATION_SIZE:]
+    if len(gate) < VALIDATION_SIZE:
+        raise ValueError(
+            f"재학습 검증에는 최근 {VALIDATION_SPAN_DAYS}일 안의 예보가 있는 "
+            f"정답 {VALIDATION_SIZE}건이 필요합니다(현재 {len(gate)}건)"
+        )
+    cutoff = gate[0]
+    if cutoff <= max(
+        incumbent.metadata.get("training_end", ""),
+        incumbent.metadata.get("validation_end", ""),
+    ):
+        raise ValueError("재학습 검증 구간은 기존 모델 학습·검증 종료 이후여야 합니다")
+    selection_cutoff = (parse_timestamp(cutoff) - timedelta(days=28)).isoformat()
+    train = regional.part(data, lambda stamp: stamp < selection_cutoff)
+    selection = regional.part(data, lambda stamp: selection_cutoff <= stamp < cutoff)
+    validation = regional.part(data, lambda stamp: stamp >= cutoff)
+    if len(train["y"]) < regional.MIN_TRAINING_SAMPLES or not selection["y"]:
+        raise ValueError("재학습에는 검증 이전의 학습 구간과 선택 구간이 필요합니다")
+    candidate = fallback.fit(
+        train["samples"],
+        selection["samples"],
+        current.reference,
+        current.version,
+        current.scope,
+    )
+    scores = _evaluate_regional(candidate, validation)
+    scores["incumbent"] = _evaluate_regional(current, validation)["model"]
+    passed = passes_gate(
+        scores["model"]["rmse"],
+        {k: scores[k]["rmse"] for k in ("persistence", "weekly_mean")},
+        scores["incumbent"]["rmse"],
+    )
+    threshold = incumbent.metadata.get("drift_threshold_wape_pct")
+    exported = regional.to_keras(candidate)
+    metadata = _metadata(
+        train,
+        validation,
+        {"validation": scores},
+        0,
+        "fine-tune",
+        threshold,
+        incumbent.scaler,
+    )
+    metadata.update(
+        model_type=regional.MODEL_TYPE,
+        selected_candidate=regional.MODEL_TYPE,
+        architecture=exported.name,
+        selection_start=selection["timestamps"][0],
+        selection_end=selection["timestamps"][-1],
+        parent_version=incumbent.registry_version or incumbent.version,
+        gate_passed=passed,
+        selection_candidates={
+            regional.MODEL_TYPE: _evaluate_regional(candidate, selection)["model"]
+        },
+        fallback=_fallback_metadata(candidate, threshold, validation["samples"]),
+        diagnosis=incumbent.metadata.get("diagnosis"),
+    )
+    metadata.update(metadata_extra or {})
+    return _log_and_register(
+        exported,
+        incumbent.scaler,
+        metadata,
+        passed,
+        np.asarray([train["samples"][0].inputs], dtype="float32"),
+        model_name=model_name,
         promote=promote,
     )
 
@@ -574,6 +748,15 @@ def fine_tune(
     earliest = (end - timedelta(days=365) + timedelta(days=1)).isoformat()
     ordered = [row for row in ordered if row["timestamp"] >= earliest]
     incumbent = incumbent if incumbent is not None else get_model()
+    if regional.is_regional(incumbent.metadata):
+        return _refit_regional(
+            ordered,
+            end,
+            incumbent=incumbent,
+            model_name=model_name,
+            metadata_extra=metadata_extra,
+            promote=promote,
+        )
     windows = [
         (w, t)
         for w, t in sample_windows(ordered)

@@ -4,24 +4,21 @@ import hashlib
 import json
 import logging
 
-from data.daily_features import parse_timestamp
-
 from serving_app.config import DEMO_MODEL_NAME, MODEL_NAME
 
-DEFAULT_START = "2024-07-21T00:00:00"
+DEFAULT_START = "2024-04-28T00:00:00"
+CAPACITY_FACTOR_LIMIT = 0.08
 logger = logging.getLogger("solar_aiops")
 
 
 def inject_curtailment(rows):
-    """3일마다 발전량을 10%로 제한한 별도 사본."""
+    """맑은 날의 출력 제한처럼 일별 발전량이 이용률 상한을 넘지 못하는 별도 사본."""
     changed = []
     for source in rows:
         row = dict(source)
-        if (
-            row["generation_mwh"] is not None
-            and parse_timestamp(row["timestamp"]).toordinal() % 3 == 0
-        ):
-            row["generation_mwh"] *= 0.1
+        if row["generation_mwh"] is not None and row["capacity_mw"] is not None:
+            limit = row["capacity_mw"] * 24 * CAPACITY_FACTOR_LIMIT
+            row["generation_mwh"] = min(row["generation_mwh"], limit)
         changed.append(row)
     return changed
 
@@ -44,7 +41,7 @@ def run_simulation(
         source_hash
         if scenario == "normal"
         else hashlib.sha256(
-            (source_hash + ":daily-curtailment-v2-every-3-days").encode()
+            (source_hash + ":daily-curtailment-v3-capacity-factor-limit").encode()
         ).hexdigest()
     )
     base_version = model_identity(incumbent)
@@ -73,7 +70,7 @@ def run_simulation(
         "scenario": scenario,
         "description": "원본 데이터"
         if scenario == "normal"
-        else "3일마다 일별 총발전량을 10%로 제한한 합성 시나리오",
+        else "일별 발전량을 이용률 8% 이하로 제한한 합성 시나리오",
         "start_timestamp": start_timestamp,
         "cutoff_timestamp": batch.records[-1]["timestamp"],
         "base_model_version": base_version,

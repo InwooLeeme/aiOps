@@ -47,7 +47,9 @@ def main(argv=None):
 
     rows = load_rows(DATA / "aggregated" / "jeju_solar_daily_2019_2024.csv")
     keras_model, prepared, metadata, _ = _train(rows, BASE_EPOCHS)
-    model = LoadedModel(keras_model, prepared["scaler"], "evaluation")
+    model = LoadedModel(
+        keras_model, prepared["scaler"], "evaluation", metadata=metadata
+    )
     backup = fallback.FallbackModel.from_metadata(metadata)
     windows = {t["timestamp"]: w for w, t in sample_windows(rows)}
     answers = [
@@ -73,7 +75,8 @@ def main(argv=None):
         main_days, gap_days = {}, {}
         for stamp in answers:
             if stamp in windows:
-                main_days[stamp] = model.predict_one(windows[stamp], find(stamp))
+                forecast = find_region(stamp) if model.regional else find(stamp)
+                main_days[stamp] = model.predict_one(windows[stamp], forecast)
             elif capacity := fallback.latest_capacity(rows, stamp):
                 level = backup.level(rows, stamp)
                 gap_days[stamp] = backup.predict(

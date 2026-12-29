@@ -21,6 +21,7 @@ from serving_app import (
     config,
     forecasts,
     model_loader,
+    regional,
     registry,
     scheduler,
 )
@@ -59,9 +60,12 @@ def system_info():
     rule = drift_rule(metadata)
     return {
         "seq_len": SEQ_LEN,
-        "n_features": len(metadata.get("feature_columns") or FEATURE_COLUMNS),
+        "n_features": len(metadata["fallback"]["weights"]) - 1
+        if regional.is_regional(metadata)
+        else len(metadata.get("feature_columns") or FEATURE_COLUMNS),
         "uses_forecast": "forecast_radiation"
         in (metadata.get("feature_columns") or []),
+        "model_type": metadata.get("model_type") or "sequence",
         "unit": "MWh",
         "horizon_days": 1,
         "granularity": "daily",
