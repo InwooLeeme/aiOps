@@ -21,3 +21,8 @@ FINE_TUNE_LR = 1e-4
 MIN_IMPROVEMENT = 0.05
 # 게이트에서 탈락한 뒤 새 관측이 이만큼 쌓일 때까지 다시 학습하지 않는다.
 RETRAIN_COOLDOWN_DAYS = 7
+VALIDATION_SIZE = 14
+# 결측이 있어도 재학습이 막히지 않도록 최근 45일 안의 정답 14건으로 검증한다.
+VALIDATION_SPAN_DAYS = 45
+# 예보 문제로 판단해도 이 횟수만큼 이어지면 모델도 다시 학습해 본다.
+MAX_CONSECUTIVE_HOLDS = 7

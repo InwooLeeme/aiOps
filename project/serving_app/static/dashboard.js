@@ -228,9 +228,15 @@ async function loadEvents() {
   $("recent-events").innerHTML = events.length ? events.slice(0,6).map((e)=>`<div class="event ${e.level === "WARNING" ? "warn" : ""}"><span class="event-icon" aria-hidden="true">${e.level === "WARNING" ? "!" : "i"}</span><div><p>${escapeHtml(e.message)}</p><small>${escapeHtml(relativeTime(e.timestamp))}</small></div></div>`).join("") : '<p class="empty">아직 기록된 이벤트가 없습니다.<br>Simulation 탭에서 정상·드리프트 배치를 실행해보세요.</p>';
 }
 function trainingOutcome(trained) {
-  return ({promoted:"운영 모델 교체 완료",demo_verified:"시연 후보 검증 통과",gate_rejected:"검증 게이트 미통과",activation_failed:"모델 활성화 실패",cooldown:"재학습 대기 기간",failed:"학습 실패",blocked:"재학습 조건 미충족"})[trained?.status] ?? "재학습 결과 확인 필요";
+  return ({promoted:"운영 모델 교체 완료",demo_verified:"시연 후보 검증 통과",gate_rejected:"검증 게이트 미통과",activation_failed:"모델 활성화 실패",cooldown:"재학습 대기 기간",skipped:"재학습 보류",failed:"학습 실패",blocked:"재학습 조건 미충족"})[trained?.status] ?? "재학습 결과 확인 필요";
+}
+const causes={generation_shortfall:"발전량 저하 의심",generation_surplus:"발전량 증가 의심",forecast_error:"예보 오차",data_gap:"관측 부족",capacity_change:"설비용량 변화",model_drift:"모델 불일치"};
+function renderDiagnosis(diagnosis) {
+  const box=$("diagnosis-note");box.hidden=!diagnosis;
+  box.innerHTML=diagnosis ? `${pill(`의심 원인 · ${causes[diagnosis.cause] ?? diagnosis.cause}`,"warn")} ${escapeHtml(diagnosis.message)}.` : "";
 }
 function renderPipeline() {
+  renderDiagnosis(state.lastRun?.check.diagnosis);
   let statuses = stages.map(()=>["idle","대기 중"]);
   if (state.lastRun) {
     const check=state.lastRun.check;

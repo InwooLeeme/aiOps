@@ -223,26 +223,50 @@ def evaluation_message(result) -> str | None:
     outcome = {
         "promoted": f"새 모델 v{trained.get('served_model_version')}로 교체했습니다",
         "gate_rejected": "재학습 후보가 검증을 통과하지 못해 기존 모델을 유지합니다",
+        "skipped": "재학습하지 않고 기존 모델을 유지합니다",
     }.get(
         trained.get("status"),
         f"재학습하지 못했습니다: {trained.get('reason') or '서버 로그를 확인하세요'}",
     )
     score = check.get("wape_pct")
     wape = "계산 불가" if score is None else f"{score:.1f}%"
+    cause = (check.get("diagnosis") or {}).get("message")
+    reason = f" 의심 원인: {cause}." if cause else ""
     return (
         f"{result['cutoff_timestamp'][:10]}까지 성능 저하 감지"
-        f"(모델 v{result['model_version']}, WAPE {wape}). {outcome}"
+        f"(모델 v{result['model_version']}, WAPE {wape}).{reason} {outcome}"
     )
 
 
-def _evaluate(path, records, rows, model, cutoff, rule, skip_reason):
+def held_long_enough(db, version, cutoff) -> bool:
+    """재학습을 미룬 평가가 최근 연속으로 MAX_CONSECUTIVE_HOLDS번 이어졌는지."""
+    rows = db.execute(
+        "SELECT result FROM monitoring_runs WHERE model_version=? AND cutoff<? "
+        "ORDER BY cutoff DESC LIMIT ?",
+        (version, cutoff, config.MAX_CONSECUTIVE_HOLDS),
+    ).fetchall()
+    statuses = [
+        (json.loads(row["result"]).get("check", {}).get("retraining") or {}).get(
+            "status"
+        )
+        for row in rows
+    ]
+    return statuses == ["skipped"] * config.MAX_CONSECUTIVE_HOLDS
+
+
+def _evaluate(path, records, rows, model, cutoff, rule, skip_reason, force):
     """예약한 평가를 실행하고 결과를 저장한다. 호출자가 공용 잠금을 보유한다."""
     from serving_app.monitoring.retrain_trigger import check_and_trigger
 
     version = str(model.registry_version or model.version)
     try:
         check = check_and_trigger(
-            records, **rule, rows=rows, incumbent=model, skip_reason=skip_reason
+            records,
+            **rule,
+            rows=rows,
+            incumbent=model,
+            skip_reason=skip_reason,
+            force_retrain=force,
         )
     except Exception:
         logging.getLogger(__name__).exception("운영 관측 평가 실패")
@@ -280,6 +304,7 @@ def reconcile(path, rows, *, background=False):
     background=True이면 재학습이 필요할 때 별도 스레드에 맡기고 바로 반환한다.
     """
     from serving_app import model_loader
+    from serving_app.monitoring.retrain_trigger import diagnose, should_retrain
     from serving_app.routers.predict import _replay_lock
 
     now = now_kst()
@@ -342,6 +367,7 @@ def reconcile(path, rows, *, background=False):
                 if not (retryable or expired):
                     return {"matched": matched, "status": "already_evaluated"}
             skip_reason = cooldown_reason(db, version, cutoff)
+            force = held_long_enough(db, version, cutoff)
             db.execute(
                 "INSERT OR REPLACE INTO monitoring_runs VALUES (?, ?, ?)",
                 (
@@ -357,11 +383,12 @@ def reconcile(path, rows, *, background=False):
                     ),
                 ),
             )
-        job = (path, records, rows, model, cutoff, rule, skip_reason)
+        job = (path, records, rows, model, cutoff, rule, skip_reason, force)
         will_train = (
             check["status"] == "performance_degraded"
             and skip_reason is None
             and os.getenv("MODEL_SOURCE", "local").lower() == "mlflow"
+            and should_retrain(diagnose(records, rows, model), force)
         )
         if background and will_train:
 

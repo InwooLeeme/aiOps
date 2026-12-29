@@ -16,6 +16,13 @@ assert.ok(elements.get('simulation-status').innerHTML.includes('시연 모델 v4
 assert.ok(!elements.get('simulation-status').innerHTML.includes('교체 완료'));
 assert.ok(elements.get('pipeline-track').innerHTML.includes('운영 모델 유지'));
 assert.ok(elements.get('simulation-summary').innerHTML.includes('WAPE 56.2%'));
+assert.equal(elements.get('diagnosis-note').hidden,true);
+context.result.drift_check.diagnosis={cause:'forecast_error',action:'hold',message:'<b>예보</b> 어긋남'};
+context.result.retraining={status:'skipped',promoted:false,reason:'보류'};
+vm.runInContext('renderSimulation(result)',context);
+assert.ok(elements.get('diagnosis-note').innerHTML.includes('예보 오차'));
+assert.ok(!elements.get('diagnosis-note').innerHTML.includes('<b>예보'));
+assert.ok(elements.get('simulation-status').innerHTML.includes('재학습 보류'));
 console.log('dashboard UI status checks passed');
 (async()=>{
   context.document.querySelectorAll=()=>[];
