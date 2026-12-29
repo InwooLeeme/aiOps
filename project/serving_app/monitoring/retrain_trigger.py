@@ -6,10 +6,24 @@ from datetime import timedelta
 
 from data.daily_features import parse_timestamp, sample_windows
 
+from serving_app import diagnosis
 from serving_app.config import DEMO_MODEL_NAME, MODEL_NAME
 from serving_app.monitoring.drift_detector import assess_drift
 
 logger = logging.getLogger("solar_aiops")
+
+
+def diagnose(records, rows, incumbent) -> dict | None:
+    """진단에 실패해도 감지와 재학습은 계속한다."""
+    try:
+        return diagnosis.diagnose(records, rows, incumbent.metadata)
+    except Exception:
+        logger.exception("[진단] 실패: 원인 없이 재학습 여부를 판단합니다")
+        return None
+
+
+def should_retrain(cause: dict | None, force: bool = False) -> bool:
+    return force or cause is None or cause["action"] == diagnosis.RETRAIN
 
 
 def check_and_trigger(
@@ -22,6 +36,7 @@ def check_and_trigger(
     metadata_extra=None,
     demo=False,
     skip_reason=None,
+    force_retrain=False,
 ) -> dict:
     """demo=True이면 재학습·검증까지만 하고 운영 모델은 교체하지 않는다."""
     result = assess_drift(records, threshold, metric)
@@ -37,11 +52,22 @@ def check_and_trigger(
         threshold,
         "%" if metric == "wape" else " MWh",
     )
+    if rows is not None and incumbent is not None:
+        result["diagnosis"] = diagnose(records, rows, incumbent)
+    cause = result.get("diagnosis")
+    if cause:
+        logger.warning("[진단] %s: %s", cause["cause"], cause["message"])
     if skip_reason:
         result["retraining"] = {
             "status": "cooldown",
             "promoted": False,
             "reason": skip_reason,
+        }
+    elif not should_retrain(cause, force_retrain):
+        result["retraining"] = {
+            "status": "skipped",
+            "promoted": False,
+            "reason": cause["message"],
         }
     elif os.getenv("MODEL_SOURCE", "local").lower() != "mlflow":
         result["retraining"] = {
