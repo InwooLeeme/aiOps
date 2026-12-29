@@ -55,8 +55,11 @@ def issue_forecast(path: Path) -> dict:
         if backup is None or capacity is None or now.minute < FALLBACK_MINUTE:
             return {"status": "waiting_for_data"}
     if backup or model.scaler.uses_forecast:
+        ensure = weather.ensure
+        if backup and backup.version >= 3:
+            ensure = weather.ensure_region
         try:
-            if weather.ensure(today) is None:
+            if ensure(today) is None:
                 return {"status": "waiting_for_weather"}
         except (OSError, ValueError, KeyError) as exc:
             # requests의 통신 오류는 OSError에 포함된다. 다음 확인 때 다시 받는다.
@@ -64,7 +67,7 @@ def issue_forecast(path: Path) -> dict:
             return {"status": "waiting_for_weather"}
     if backup:
         level = backup.level(rows, today)
-        value = backup.predict(today, capacity, weather.lookup(today), level)
+        value = backup.predict(today, capacity, backup.forecast(today), level)
     else:
         value = model.predict_one(window)
     # 학습·추론 중 1시가 지났다면 save_prediction이 운영 집계에서 제외한다.

@@ -7,7 +7,6 @@
 """
 
 import numpy as np
-from data import weather
 from data.daily_features import complete_point, parse_timestamp
 
 from serving_app.fallback import FallbackModel, latest_capacity
@@ -38,7 +37,7 @@ def _measure(weights, fallback, days: list[tuple[dict, float]], rows) -> dict | 
     planned = []
     for row, _ in days:
         capacity = latest_capacity(rows, row["timestamp"]) or row["capacity_mw"]
-        forecast = weather.lookup(row["timestamp"])
+        forecast = fallback.forecast(row["timestamp"])
         planned.append(
             fallback.predict(row["timestamp"], capacity, forecast) if forecast else None
         )
