@@ -4,6 +4,7 @@ import math
 from datetime import timedelta
 
 import numpy as np
+from data.capacity import NO_SCOPE, CapacityScope
 from data.daily_features import complete_point, parse_timestamp
 
 RIDGE = 0.01
@@ -15,7 +16,7 @@ LEVEL_RANGE = (0.4, 1.6)
 LEVEL_STRENGTH = 0.5
 
 
-def reference_features(row: dict) -> list[float]:
+def reference_features(row: dict, scope: CapacityScope = NO_SCOPE) -> list[float]:
     """관측 날씨와 계절. 모두 설비용량에 비례하게 만든다."""
     day = parse_timestamp(row["timestamp"]).timetuple().tm_yday
     phase = 2 * math.pi * (day - 1) / 365.25
@@ -25,34 +26,37 @@ def reference_features(row: dict) -> list[float]:
     values += [cloud, cloud**2, cloud * s, cloud * c, cloud**2 * c]
     values += [humidity, humidity**2, humidity * c, humidity * cloud]
     values += [row["temperature"] / 30, row["wind_speed"] / 10]
-    return [row["capacity_mw"] / 1000 * value for value in values]
+    capacity = scope.apply(row["timestamp"], row["capacity_mw"])
+    return [capacity / 1000 * value for value in values]
 
 
-def fit_weights(rows: list[dict]) -> list[float]:
+def fit_weights(rows: list[dict], scope: CapacityScope = NO_SCOPE) -> list[float]:
     train = [r for r in rows if complete_point(r)]
     if not train:
         raise ValueError("기준 발전량을 계산할 관측이 없습니다")
-    x = np.asarray([reference_features(r) for r in train], dtype=float)
+    x = np.asarray([reference_features(r, scope) for r in train], dtype=float)
     y = np.asarray([r["generation_mwh"] for r in train], dtype=float)
     return np.linalg.solve(x.T @ x + RIDGE * np.eye(x.shape[1]), x.T @ y).tolist()
 
 
-def expected_generation(weights, rows: list[dict]) -> np.ndarray:
-    x = np.asarray([reference_features(r) for r in rows], dtype=float)
+def expected_generation(
+    weights, rows: list[dict], scope: CapacityScope = NO_SCOPE
+) -> np.ndarray:
+    x = np.asarray([reference_features(r, scope) for r in rows], dtype=float)
     return np.maximum(0.0, x @ np.asarray(weights))
 
 
 class GenerationLevel:
     """대상일 전날까지의 관측만으로 예측에 곱할 보정값을 계산한다."""
 
-    def __init__(self, rows: list[dict], weights):
+    def __init__(self, rows: list[dict], weights, scope: CapacityScope = NO_SCOPE):
         complete = sorted(
             (r for r in rows if complete_point(r)), key=lambda r: r["timestamp"]
         )
         self.days = [parse_timestamp(r["timestamp"]) for r in complete]
         self.actual = [float(r["generation_mwh"]) for r in complete]
         self.expected = (
-            expected_generation(weights, complete).tolist() if complete else []
+            expected_generation(weights, complete, scope).tolist() if complete else []
         )
 
     def factor(self, timestamp) -> float:

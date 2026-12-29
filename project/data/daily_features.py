@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from data import weather
+from data.capacity import NO_SCOPE, CapacityScope
 
 SEQ_LEN = 14
 COLUMN_MAP = {
@@ -240,7 +241,7 @@ def sample_windows(rows: list[dict], seq_len: int = SEQ_LEN):
         previous = stamp
 
 
-def point_features(row: dict) -> list[float]:
+def point_features(row: dict, scope: CapacityScope = NO_SCOPE) -> list[float]:
     if not complete_point(row):
         raise ValueError("입력 특징에 결측이 있습니다")
     stamp = parse_timestamp(row["timestamp"])
@@ -252,7 +253,9 @@ def point_features(row: dict) -> list[float]:
         * (stamp - year_start).total_seconds()
         / (year_end - year_start).total_seconds()
     )
-    return [float(row[c]) for c in NUMERIC_COLUMNS] + [
+    values = {c: float(row[c]) for c in NUMERIC_COLUMNS}
+    values["capacity_mw"] = scope.apply(row["timestamp"], values["capacity_mw"])
+    return list(values.values()) + [
         math.sin(phase),
         math.cos(phase),
     ]
@@ -260,13 +263,20 @@ def point_features(row: dict) -> list[float]:
 
 class SolarScaler:
     features = FEATURE_COLUMNS
+    scope = NO_SCOPE
 
     @property
     def uses_forecast(self) -> bool:
         return len(self.features) > len(FEATURE_COLUMNS)
 
-    def fit(self, rows: list[dict], forecast_vectors: list | None = None):
-        points = [point_features(r) for r in rows if complete_point(r)]
+    def fit(
+        self,
+        rows: list[dict],
+        forecast_vectors: list | None = None,
+        scope: CapacityScope = NO_SCOPE,
+    ):
+        self.scope = scope
+        points = [point_features(r, scope) for r in rows if complete_point(r)]
         if not points:
             raise ValueError("스케일러를 학습할 완전한 관측값이 없습니다")
         self.minimum = [min(col) for col in zip(*points, strict=True)]
@@ -291,12 +301,16 @@ class SolarScaler:
 
     def transform_point(self, row: dict) -> list[float]:
         n = len(FEATURE_COLUMNS)
-        return self._scale(point_features(row), self.minimum[:n], self.maximum[:n])
+        return self._scale(
+            point_features(row, self.scope), self.minimum[:n], self.maximum[:n]
+        )
 
-    def transform_forecast(self, forecast: dict, capacity_mw: float) -> list[float]:
+    def transform_forecast(
+        self, forecast: dict, capacity_mw: float, target
+    ) -> list[float]:
         n = len(FEATURE_COLUMNS)
         return self._scale(
-            weather.feature_vector(forecast, capacity_mw),
+            weather.feature_vector(forecast, self.scope.apply(target, capacity_mw)),
             self.minimum[n:],
             self.maximum[n:],
         )
@@ -310,7 +324,8 @@ class SolarScaler:
             return points
         if forecast is None:
             raise ValueError("예측 대상일의 기상예보가 필요합니다")
-        extra = self.transform_forecast(forecast, window[-1]["capacity_mw"])
+        target = weather.next_day(window[-1]["timestamp"])
+        extra = self.transform_forecast(forecast, window[-1]["capacity_mw"], target)
         return [point + extra for point in points]
 
     def scale_target(self, value: float) -> float:
@@ -332,6 +347,7 @@ class SolarScaler:
                     "seq_len": SEQ_LEN,
                     "minimum": self.minimum,
                     "maximum": self.maximum,
+                    "capacity_scope": self.scope.to_dict(),
                 }
             ),
             encoding="utf-8",
@@ -349,6 +365,7 @@ class SolarScaler:
         scaler = cls()
         scaler.minimum, scaler.maximum = payload["minimum"], payload["maximum"]
         scaler.features = payload["features"]
+        scaler.scope = CapacityScope.from_dict(payload.get("capacity_scope"))
         if {len(scaler.minimum), len(scaler.maximum)} != {len(scaler.features)}:
             raise ValueError("스케일러 특징 수가 다릅니다")
         if not all(math.isfinite(v) for v in scaler.minimum + scaler.maximum):

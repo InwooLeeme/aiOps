@@ -7,6 +7,7 @@
 """
 
 import numpy as np
+from data.capacity import NO_SCOPE, CapacityScope
 from data.daily_features import complete_point, parse_timestamp
 
 from serving_app.fallback import FallbackModel, latest_capacity
@@ -27,9 +28,9 @@ WEATHER_COLUMNS = (
 RETRAIN, HOLD, CHECK_DATA = "retrain", "hold", "check_data"
 
 
-def _measure(weights, fallback, days: list[tuple[dict, float]], rows) -> dict | None:
+def _measure(weights, fallback, days, rows, scope) -> dict | None:
     """days는 (관측 행, 실제 발전량). 발전 수준과 예보 차이를 %로 계산한다."""
-    expected = expected_generation(weights, [row for row, _ in days])
+    expected = expected_generation(weights, [row for row, _ in days], scope)
     total = float(expected.sum())
     if total <= 0:
         return None
@@ -52,14 +53,20 @@ def _measure(weights, fallback, days: list[tuple[dict, float]], rows) -> dict | 
     }
 
 
-def fit(rows: list[dict], fallback: FallbackModel, train_end: str, limit_end: str):
+def fit(
+    rows: list[dict],
+    fallback: FallbackModel,
+    train_end: str,
+    limit_end: str,
+    scope: CapacityScope = NO_SCOPE,
+):
     """train_end 전으로 기준을 적합하고 [train_end, limit_end)로 정상 범위를 정한다."""
     usable = [r for r in rows if complete_point(r)]
     train = [r for r in usable if r["timestamp"] < train_end]
     normal = [r for r in usable if train_end <= r["timestamp"] < limit_end]
     if not train or len(normal) < WINDOW:
         return None
-    weights = fit_weights(train)
+    weights = fit_weights(train, scope)
     levels, gaps = [], []
     for end in range(WINDOW, len(normal) + 1):
         window = normal[end - WINDOW : end]
@@ -67,7 +74,7 @@ def fit(rows: list[dict], fallback: FallbackModel, train_end: str, limit_end: st
         if (last - first).days >= MAX_SPAN_DAYS:
             continue
         measured = _measure(
-            weights, fallback, [(r, r["generation_mwh"]) for r in window], rows
+            weights, fallback, [(r, r["generation_mwh"]) for r in window], rows, scope
         )
         if measured:
             levels.append(measured["generation_level_pct"])
@@ -79,6 +86,7 @@ def fit(rows: list[dict], fallback: FallbackModel, train_end: str, limit_end: st
         "weights": weights,
         # 예비 모델은 재학습으로 바뀌므로 진단용 사본을 따로 둔다.
         "forecast_model": fallback.to_dict(),
+        "capacity_scope": scope.to_dict(),
         "level_low_pct": float(np.percentile(levels, 5)),
         "level_high_pct": float(np.percentile(levels, 95)),
         "forecast_gap_limit_pct": float(np.percentile(gaps, 95)),
@@ -115,7 +123,13 @@ def diagnose(records: list[dict], rows: list[dict], metadata: dict) -> dict | No
     }
     measured = None
     if len(days) >= MIN_OBSERVED:
-        measured = _measure(reference["weights"], fallback, days, rows)
+        measured = _measure(
+            reference["weights"],
+            fallback,
+            days,
+            rows,
+            CapacityScope.from_dict(reference.get("capacity_scope")),
+        )
     if measured is None:
         return _result(
             "data_gap",

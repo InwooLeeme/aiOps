@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import numpy as np
-from data import weather
+from data import capacity, weather
 from data.daily_features import (
     SEQ_LEN,
     SolarScaler,
@@ -92,7 +92,9 @@ def _partition(windows, scaler):
             forecast = weather.lookup(target["timestamp"])
             if forecast is None:
                 continue  # 예보가 없는 날짜를 다른 값으로 채우지 않는다.
-            extra = scaler.transform_forecast(forecast, window[-1]["capacity_mw"])
+            extra = scaler.transform_forecast(
+                forecast, window[-1]["capacity_mw"], target["timestamp"]
+            )
         for point in window:
             key = point["timestamp"]
             if key not in transformed:
@@ -112,18 +114,21 @@ def _partition(windows, scaler):
 
 
 def prepare_training_data(rows: list[dict]) -> dict:
+    scope = capacity.configured()
     rows = sorted(rows, key=lambda r: r["timestamp"])
     fitting = [r for r in rows if r["timestamp"] < "2023-01-01"]
     if not fitting:
         raise ValueError("2023년 이전 학습 데이터가 필요합니다")
     vectors = [
-        weather.feature_vector(forecast, window[-1]["capacity_mw"])
+        weather.feature_vector(
+            forecast, scope.apply(target["timestamp"], window[-1]["capacity_mw"])
+        )
         for window, target in sample_windows(fitting)
         if (forecast := weather.lookup(target["timestamp"]))
     ]
     if not vectors:
         raise ValueError("학습 기간의 기상예보가 필요합니다")
-    scaler = SolarScaler().fit(fitting, vectors)
+    scaler = SolarScaler().fit(fitting, vectors, scope)
     groups = {"train": [], "validation": [], "test": []}
     for window, target in sample_windows(rows):
         timestamp = target["timestamp"]
@@ -238,12 +243,14 @@ def _fallback_metadata(model, threshold, validation) -> dict:
 
 
 def _train_fallback(rows, version=fallback.VERSION) -> dict:
-    weights = reference.fit_weights([r for r in rows if r["timestamp"] < "2023-01-01"])
-    data = fallback.samples(rows, weights, version)
+    scope = capacity.configured()
+    past = [r for r in rows if r["timestamp"] < "2023-01-01"]
+    weights = reference.fit_weights(past, scope)
+    data = fallback.samples(rows, weights, version, scope)
     train = [s for s in data if s.timestamp < "2023-01-01"]
     selection = [s for s in data if "2023-01-01" <= s.timestamp < "2023-07-01"]
     validation = [s for s in data if "2023-07-01" <= s.timestamp < "2024-01-01"]
-    model = fallback.fit(train, selection, weights, version)
+    model = fallback.fit(train, selection, weights, version, scope)
     threshold = calibrate_wape_threshold(model.records(selection + validation))
     return _fallback_metadata(model, threshold, validation)
 
@@ -255,13 +262,15 @@ def _refit_fallback(rows, incumbent, selection_cutoff, cutoff) -> dict | None:
         return None
     if current.version != fallback.VERSION:
         return incumbent.metadata["fallback"]
-    data = fallback.samples(rows, current.reference)
+    data = fallback.samples(rows, current.reference, current.version, current.scope)
     train = [s for s in data if s.timestamp < selection_cutoff]
     selection = [s for s in data if selection_cutoff <= s.timestamp < cutoff]
     validation = [s for s in data if s.timestamp >= cutoff]
     if not train or not selection:
         return incumbent.metadata["fallback"]
-    refitted = fallback.fit(train, selection, current.reference)
+    refitted = fallback.fit(
+        train, selection, current.reference, current.version, current.scope
+    )
     chosen = min((current, refitted), key=lambda model: model.rmse(selection))
     threshold = incumbent.metadata["fallback"].get("drift_threshold_wape_pct")
     return _fallback_metadata(chosen, threshold, validation)
@@ -286,6 +295,7 @@ def _metadata(train, validation, metrics, epochs, mode, wape_threshold, scaler):
             "fine-tuned models inherit it; falls back to 1.5 * validation RMSE"
         ),
         "feature_columns": scaler.features,
+        "capacity_scope": scaler.scope.to_dict(),
         "seq_len": SEQ_LEN,
         "unit": "MWh",
         "granularity": "daily",
@@ -398,6 +408,7 @@ def _train(rows, epochs):
         ),
         "2023-01-01",
         "2024-01-01",
+        capacity.configured(),
     )
     metadata["architecture"] = model.name
     metadata["selection_start"] = selection["timestamps"][0]
