@@ -25,11 +25,12 @@ class DiagnosisTests(unittest.TestCase):
     def setUpClass(cls):
         cls.rows = load_rows(DATA / "aggregated/jeju_solar_daily_2019_2024.csv")
         cls.weights = fit_weights([r for r in cls.rows if r["timestamp"] < "2023"])
-        samples = fallback.samples(cls.rows, cls.weights)
+        samples = fallback.samples(cls.rows, cls.weights, version=2)
         cls.forecast = fallback.fit(
             [s for s in samples if s.timestamp < "2023"],
             [s for s in samples if "2023-01" <= s.timestamp < "2023-07"],
             cls.weights,
+            version=2,
         )
         reference = diagnosis.fit(cls.rows, cls.forecast, "2023-01-01", "2024-01-01")
         json.dumps(reference, allow_nan=False)
@@ -39,7 +40,7 @@ class DiagnosisTests(unittest.TestCase):
         """예비 모델의 예측을 예측값으로 쓰는 14건."""
         first = datetime.fromisoformat(start)
         wanted = {(first + timedelta(days=i)).isoformat() for i in range(days)}
-        samples = fallback.samples(rows, self.weights)
+        samples = fallback.samples(rows, self.weights, version=2)
         data = [s for s in samples if s.timestamp in wanted]
         self.assertEqual(len(data), days)
         return [{**r, "kind": kind} for r in self.forecast.records(data)]

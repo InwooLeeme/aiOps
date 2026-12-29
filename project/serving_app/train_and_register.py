@@ -237,13 +237,13 @@ def _fallback_metadata(model, threshold, validation) -> dict:
     }
 
 
-def _train_fallback(rows) -> dict:
+def _train_fallback(rows, version=fallback.VERSION) -> dict:
     weights = reference.fit_weights([r for r in rows if r["timestamp"] < "2023-01-01"])
-    data = fallback.samples(rows, weights)
+    data = fallback.samples(rows, weights, version)
     train = [s for s in data if s.timestamp < "2023-01-01"]
     selection = [s for s in data if "2023-01-01" <= s.timestamp < "2023-07-01"]
     validation = [s for s in data if "2023-07-01" <= s.timestamp < "2024-01-01"]
-    model = fallback.fit(train, selection, weights)
+    model = fallback.fit(train, selection, weights, version)
     threshold = calibrate_wape_threshold(model.records(selection + validation))
     return _fallback_metadata(model, threshold, validation)
 
@@ -392,7 +392,10 @@ def _train(rows, epochs):
     metadata["fallback"] = _train_fallback(rows)
     metadata["diagnosis"] = diagnosis.fit(
         rows,
-        fallback.FallbackModel.from_metadata(metadata),
+        # 기본 모델이 쓰는 것과 같은 한 지점 예보로 예보 오차를 판단한다.
+        fallback.FallbackModel.from_metadata(
+            {"fallback": _train_fallback(rows, version=2)}
+        ),
         "2023-01-01",
         "2024-01-01",
     )
