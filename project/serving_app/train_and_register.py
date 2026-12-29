@@ -18,10 +18,11 @@ from data.daily_features import (
     SEQ_LEN,
     SolarScaler,
     load_rows,
+    parse_timestamp,
     sample_windows,
 )
 
-from serving_app import fallback, registry
+from serving_app import diagnosis, fallback, registry
 from serving_app.config import (
     BASE_EPOCHS,
     FINE_TUNE_EPOCHS,
@@ -31,6 +32,8 @@ from serving_app.config import (
     MODEL_NAME,
     PROJECT_ROOT,
     SEED,
+    VALIDATION_SIZE,
+    VALIDATION_SPAN_DAYS,
 )
 from serving_app.evaluation import wape_pct
 from serving_app.monitoring.drift_detector import (
@@ -384,6 +387,12 @@ def _train(rows, epochs):
         selection_candidates=candidates,
     )
     metadata["fallback"] = _train_fallback(rows)
+    metadata["diagnosis"] = diagnosis.fit(
+        rows,
+        fallback.FallbackModel.from_metadata(metadata),
+        "2023-01-01",
+        "2024-01-01",
+    )
     metadata["architecture"] = model.name
     metadata["selection_start"] = selection["timestamps"][0]
     metadata["selection_end"] = selection["timestamps"][-1]
@@ -532,7 +541,7 @@ def fine_tune(
     metadata_extra=None,
     promote=True,
 ) -> dict:
-    """최근 365일 중 마지막 28일 선택, 마지막 14일 최종 게이트를 분리한다."""
+    """최근 365일에서 마지막 정답 14건은 최종 게이트, 그 앞 28일은 선택에 쓴다."""
     from tensorflow import keras
 
     from serving_app.model_loader import get_model
@@ -547,10 +556,22 @@ def fine_tune(
         raise ValueError("미래 시각의 관측치로 재학습할 수 없습니다")
     earliest = (end - timedelta(days=365) + timedelta(days=1)).isoformat()
     ordered = [row for row in ordered if row["timestamp"] >= earliest]
-    cutoff = (end - timedelta(days=14) + timedelta(days=1)).isoformat()
     incumbent = incumbent if incumbent is not None else get_model()
-    selection_cutoff = (end - timedelta(days=42) + timedelta(days=1)).isoformat()
-    windows = list(sample_windows(ordered))
+    windows = [
+        (w, t)
+        for w, t in sample_windows(ordered)
+        if not incumbent.scaler.uses_forecast or weather.lookup(t["timestamp"])
+    ]
+    # 결측을 건너뛴 가장 최근 정답 14건으로 검증하고, 그 앞 28일로 후보를 고른다.
+    oldest = (end - timedelta(days=VALIDATION_SPAN_DAYS - 1)).isoformat()
+    gate = [(w, t) for w, t in windows if t["timestamp"] >= oldest][-VALIDATION_SIZE:]
+    if len(gate) < VALIDATION_SIZE:
+        raise ValueError(
+            f"재학습 검증에는 최근 {VALIDATION_SPAN_DAYS}일 안에 완전한 입력을 가진 "
+            f"정답 {VALIDATION_SIZE}건이 필요합니다(현재 {len(gate)}건)"
+        )
+    cutoff = gate[0][1]["timestamp"]
+    selection_cutoff = (parse_timestamp(cutoff) - timedelta(days=28)).isoformat()
     train = _partition(
         [(w, t) for w, t in windows if t["timestamp"] < selection_cutoff],
         incumbent.scaler,
@@ -559,14 +580,9 @@ def fine_tune(
         [(w, t) for w, t in windows if selection_cutoff <= t["timestamp"] < cutoff],
         incumbent.scaler,
     )
-    validation = _partition(
-        [(w, t) for w, t in windows if t["timestamp"] >= cutoff], incumbent.scaler
-    )
-    if not len(train["y"]) or not len(selection["y"]) or len(validation["y"]) != 14:
-        raise ValueError(
-            "재학습에는 완전한 학습 구간과 "
-            "유효한 선택 구간·연속된 최종 검증 14일 구간이 필요합니다"
-        )
+    validation = _partition(gate, incumbent.scaler)
+    if not len(train["y"]) or not len(selection["y"]):
+        raise ValueError("재학습에는 검증 이전의 학습 구간과 선택 구간이 필요합니다")
     selection_end = max(
         incumbent.metadata.get("training_end", ""),
         incumbent.metadata.get("validation_end", ""),
@@ -617,6 +633,8 @@ def fine_tune(
         selection_candidates=selection_candidates,
         candidate_selection_rule="minimum selection RMSE; final gate excluded",
         fallback=_refit_fallback(ordered, incumbent, selection_cutoff, cutoff),
+        # 원래 발전 수준과 계속 비교할 수 있도록 진단 기준은 다시 적합하지 않는다.
+        diagnosis=incumbent.metadata.get("diagnosis"),
     )
     metadata.update(metadata_extra or {})
     return _log_and_register(
