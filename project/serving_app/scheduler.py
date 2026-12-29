@@ -63,7 +63,8 @@ def issue_forecast(path: Path) -> dict:
             logger.info("[자동 예측] 기상예보 받기 실패: %s", exc)
             return {"status": "waiting_for_weather"}
     if backup:
-        value = backup.predict(today, capacity, weather.lookup(today))
+        level = backup.level(rows, today)
+        value = backup.predict(today, capacity, weather.lookup(today), level)
     else:
         value = model.predict_one(window)
     # 학습·추론 중 1시가 지났다면 save_prediction이 운영 집계에서 제외한다.
