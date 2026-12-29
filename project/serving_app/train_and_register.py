@@ -22,7 +22,7 @@ from data.daily_features import (
     sample_windows,
 )
 
-from serving_app import diagnosis, fallback, registry
+from serving_app import diagnosis, fallback, reference, registry
 from serving_app.config import (
     BASE_EPOCHS,
     FINE_TUNE_EPOCHS,
@@ -238,11 +238,12 @@ def _fallback_metadata(model, threshold, validation) -> dict:
 
 
 def _train_fallback(rows) -> dict:
-    data = fallback.samples(rows)
-    train = [s for s in data if s[0] < "2023-01-01"]
-    selection = [s for s in data if "2023-01-01" <= s[0] < "2023-07-01"]
-    validation = [s for s in data if "2023-07-01" <= s[0] < "2024-01-01"]
-    model = fallback.fit(train, selection)
+    weights = reference.fit_weights([r for r in rows if r["timestamp"] < "2023-01-01"])
+    data = fallback.samples(rows, weights)
+    train = [s for s in data if s.timestamp < "2023-01-01"]
+    selection = [s for s in data if "2023-01-01" <= s.timestamp < "2023-07-01"]
+    validation = [s for s in data if "2023-07-01" <= s.timestamp < "2024-01-01"]
+    model = fallback.fit(train, selection, weights)
     threshold = calibrate_wape_threshold(model.records(selection + validation))
     return _fallback_metadata(model, threshold, validation)
 
@@ -252,13 +253,15 @@ def _refit_fallback(rows, incumbent, selection_cutoff, cutoff) -> dict | None:
     current = fallback.FallbackModel.from_metadata(incumbent.metadata)
     if current is None:
         return None
-    data = fallback.samples(rows)
-    train = [s for s in data if s[0] < selection_cutoff]
-    selection = [s for s in data if selection_cutoff <= s[0] < cutoff]
-    validation = [s for s in data if s[0] >= cutoff]
+    if current.version != fallback.VERSION:
+        return incumbent.metadata["fallback"]
+    data = fallback.samples(rows, current.reference)
+    train = [s for s in data if s.timestamp < selection_cutoff]
+    selection = [s for s in data if selection_cutoff <= s.timestamp < cutoff]
+    validation = [s for s in data if s.timestamp >= cutoff]
     if not train or not selection:
         return incumbent.metadata["fallback"]
-    refitted = fallback.fit(train, selection, scale_from=current)
+    refitted = fallback.fit(train, selection, current.reference)
     chosen = min((current, refitted), key=lambda model: model.rmse(selection))
     threshold = incumbent.metadata["fallback"].get("drift_threshold_wape_pct")
     return _fallback_metadata(chosen, threshold, validation)
