@@ -6,20 +6,18 @@
 정상 범위는 적합에 쓰지 않은 기간의 14건 구간 분포로 정한다.
 """
 
-import math
-
 import numpy as np
 from data import weather
 from data.daily_features import complete_point, parse_timestamp
 
 from serving_app.fallback import FallbackModel, latest_capacity
+from serving_app.reference import expected_generation, fit_weights
 
 WINDOW = 14
 MAX_SPAN_DAYS = 21
 MIN_OBSERVED = 7
 MAX_FALLBACK_SHARE = 0.5
 CAPACITY_CHANGE = 0.05
-RIDGE = 0.01
 WEATHER_COLUMNS = (
     "capacity_mw",
     "temperature",
@@ -30,27 +28,9 @@ WEATHER_COLUMNS = (
 RETRAIN, HOLD, CHECK_DATA = "retrain", "hold", "check_data"
 
 
-def reference_features(row: dict) -> list[float]:
-    """관측 날씨와 계절. 모두 설비용량에 비례하게 만든다."""
-    day = parse_timestamp(row["timestamp"]).timetuple().tm_yday
-    phase = 2 * math.pi * (day - 1) / 365.25
-    s, c = math.sin(phase), math.cos(phase)
-    cloud, humidity = row["cloud_cover"] / 10, row["humidity"] / 100
-    values = [1, s, c, s * c, c * c - s * s]
-    values += [cloud, cloud**2, cloud * s, cloud * c, cloud**2 * c]
-    values += [humidity, humidity**2, humidity * c, humidity * cloud]
-    values += [row["temperature"] / 30, row["wind_speed"] / 10]
-    return [row["capacity_mw"] / 1000 * value for value in values]
-
-
-def _reference(weights, rows) -> np.ndarray:
-    x = np.asarray([reference_features(r) for r in rows], dtype=float)
-    return np.maximum(0.0, x @ np.asarray(weights))
-
-
 def _measure(weights, fallback, days: list[tuple[dict, float]], rows) -> dict | None:
     """days는 (관측 행, 실제 발전량). 발전 수준과 예보 차이를 %로 계산한다."""
-    expected = _reference(weights, [row for row, _ in days])
+    expected = expected_generation(weights, [row for row, _ in days])
     total = float(expected.sum())
     if total <= 0:
         return None
@@ -80,9 +60,7 @@ def fit(rows: list[dict], fallback: FallbackModel, train_end: str, limit_end: st
     normal = [r for r in usable if train_end <= r["timestamp"] < limit_end]
     if not train or len(normal) < WINDOW:
         return None
-    x = np.asarray([reference_features(r) for r in train], dtype=float)
-    y = np.asarray([r["generation_mwh"] for r in train], dtype=float)
-    weights = np.linalg.solve(x.T @ x + RIDGE * np.eye(x.shape[1]), x.T @ y).tolist()
+    weights = fit_weights(train)
     levels, gaps = [], []
     for end in range(WINDOW, len(normal) + 1):
         window = normal[end - WINDOW : end]

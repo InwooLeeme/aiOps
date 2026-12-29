@@ -17,18 +17,27 @@ import requests
 from daily_helpers import daily_rows
 from data import weather
 from data.daily_features import SolarScaler
-from serving_app import alerts, fallback, forecasts, model_loader, scheduler
+from serving_app import (
+    alerts,
+    fallback,
+    forecasts,
+    model_loader,
+    reference,
+    scheduler,
+)
 from test_prediction_api import csv_bytes
 from test_weather_forecast import POINT
 
 
 def make_fallback():
-    count = len(fallback.features("2030-01-01", 200.0, POINT))
-    weights = [0.0] * count + [123.0]
+    count = len(fallback.features("2030-01-01", POINT))
+    # 이용률을 항상 0.025로 예측한다: 200MW × 24시간 × 0.025 = 120MWh.
     return {
-        "minimum": [0.0] * count,
-        "maximum": [1.0] * count,
-        "weights": weights,
+        "version": 2,
+        "center": [0.0] * count,
+        "scale": [1.0] * count,
+        "weights": [0.0] * count + [0.025],
+        "reference": None,
         "drift_threshold_wape_pct": 30.0,
     }
 
@@ -76,7 +85,7 @@ class OperationsTests(unittest.TestCase):
             result = scheduler.issue_forecast(self.db)
         self.assertEqual(result["status"], "issued")
         self.assertEqual(result["record"]["kind"], "fallback")
-        self.assertEqual(result["record"]["predicted"], 123.0)
+        self.assertEqual(result["record"]["predicted"], 120.0)
         self.assertTrue(result["record"]["monitoring_eligible"])
         self.assertIn("예비 모델", self.notify.call_args.args[1])
 
@@ -99,25 +108,66 @@ class OperationsTests(unittest.TestCase):
                 scheduler.issue_forecast(self.db)["status"], "waiting_for_data"
             )
 
-    def test_samples_never_read_target_day_capacity(self):
-        rows = daily_rows(3, "2024-01-01T00:00:00")
-        rows[2]["capacity_mw"] = 9999.0
-        inputs = fallback.samples(rows)[-1][1]
-        expected = fallback.features("2024-01-03", 200.0, weather.lookup("2024-01-03"))
-        self.assertEqual(inputs, expected)
+    def test_samples_never_read_target_day_observations(self):
+        rows = daily_rows(20, "2024-01-01T00:00:00")
+        weights = reference.fit_weights(rows)
+        before = fallback.samples(rows, weights)[-1]
+        rows[-1].update(capacity_mw=9999.0, cloud_cover=0.0, generation_mwh=7.0)
+        after = fallback.samples(rows, weights)[-1]
+        self.assertEqual((before.inputs, before.scale), (after.inputs, after.scale))
+        self.assertEqual(after.actual, 7.0)
 
-    def test_fit_recovers_linear_relation_and_round_trips(self):
+    def test_level_follows_recent_generation_and_needs_enough_days(self):
+        rows = daily_rows(20, "2024-01-01T00:00:00")
+        for row in rows:
+            row["generation_mwh"] = 100.0
+        weights = reference.fit_weights(rows)
+
+        def factor(share, days=20, target="2024-01-21"):
+            changed = [{**r, "generation_mwh": 100.0 * share} for r in rows[-days:]]
+            return reference.GenerationLevel(changed, weights).factor(target)
+
+        self.assertAlmostEqual(factor(1.0), 1.0, places=2)
+        # 절반(제곱근)만 반영하고, 지나친 값은 범위로 제한한다.
+        self.assertAlmostEqual(factor(0.64), 0.8, places=2)
+        self.assertAlmostEqual(factor(0.01), 0.4**0.5, places=2)
+        self.assertEqual(factor(0.64, days=4), 1.0)
+        self.assertEqual(factor(0.64, target="2024-06-01"), 1.0)
+
+    def test_scheduler_applies_the_recent_level(self):
+        rows = [r for r in self.rows[:19] if r["timestamp"][:10] != "2030-01-10"]
+        for row in rows:
+            row["generation_mwh"] = 64.0
+        self.store(rows)
+        full = [{**r, "generation_mwh": 100.0} for r in rows]
+        self.model.metadata["fallback"]["reference"] = reference.fit_weights(full)
+        with self.at(2030, 1, 20, 0, 50):
+            result = scheduler.issue_forecast(self.db)
+        self.assertAlmostEqual(result["record"]["predicted"], 96.0, delta=1)
+
+    def test_fit_recovers_relation_and_round_trips(self):
         rows = daily_rows(400, "2021-01-01T00:00:00")
         for row in rows:
-            row["generation_mwh"] = (
-                50.0 * weather.lookup(row["timestamp"])["forecast_radiation"]
-            )
-        data = fallback.samples(rows)
-        model = fallback.fit(data[:300], data[300:350])
+            radiation = weather.lookup(row["timestamp"])["forecast_radiation"]
+            row["generation_mwh"] = 200.0 * 24 * 0.01 * radiation
+        # 보정값이 항상 1이 되도록 기준 가중치를 비운다.
+        data = fallback.samples(rows, [0.0] * 16)
+        model = fallback.fit(data[:300], data[300:350], [0.0] * 16)
         self.assertLess(model.rmse(data[350:]), 5)
         restored = fallback.FallbackModel.from_metadata({"fallback": model.to_dict()})
         self.assertEqual(restored.rmse(data), model.rmse(data))
         self.assertIsNone(fallback.FallbackModel.from_metadata({}))
+
+    def test_version_1_bundle_still_predicts_without_level(self):
+        # 첫 입력(기온)의 최소-최대 정규화 값만 쓰는 예전 모델.
+        saved = {
+            "minimum": [0.0] * 15,
+            "maximum": [20.0] + [1.0] * 14,
+            "weights": [100.0] + [0.0] * 14 + [3.0],
+        }
+        model = fallback.FallbackModel.from_metadata({"fallback": saved})
+        self.assertEqual(model.level(self.rows, "2030-01-20"), 1.0)
+        self.assertAlmostEqual(model.predict("2030-01-20", 200.0, POINT), 53.0)
 
     # 기존 DB와 감시 초기화
     def test_existing_database_gains_kind_without_losing_rows(self):
