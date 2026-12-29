@@ -21,6 +21,7 @@ def check_and_trigger(
     incumbent=None,
     metadata_extra=None,
     demo=False,
+    skip_reason=None,
 ) -> dict:
     """demo=True이면 재학습·검증까지만 하고 운영 모델은 교체하지 않는다."""
     result = assess_drift(records, threshold, metric)
@@ -36,7 +37,13 @@ def check_and_trigger(
         threshold,
         "%" if metric == "wape" else " MWh",
     )
-    if os.getenv("MODEL_SOURCE", "local").lower() != "mlflow":
+    if skip_reason:
+        result["retraining"] = {
+            "status": "cooldown",
+            "promoted": False,
+            "reason": skip_reason,
+        }
+    elif os.getenv("MODEL_SOURCE", "local").lower() != "mlflow":
         result["retraining"] = {
             "status": "blocked",
             "reason": "자동 재학습은 MODEL_SOURCE=mlflow에서 실행하세요",

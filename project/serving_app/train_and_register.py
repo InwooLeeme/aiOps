@@ -21,10 +21,12 @@ from data.daily_features import (
     sample_windows,
 )
 
+from serving_app import registry
 from serving_app.config import (
     BASE_EPOCHS,
     FINE_TUNE_EPOCHS,
     FINE_TUNE_LR,
+    MIN_IMPROVEMENT,
     MODEL_DIR,
     MODEL_NAME,
     PROJECT_ROOT,
@@ -65,9 +67,11 @@ def evaluate_predictions(y_true, y_pred, timestamps) -> dict:
 def passes_gate(
     candidate: float, baselines: dict, incumbent: float | None = None
 ) -> bool:
+    """두 기준 예측보다 낮고, 기존 모델보다는 MIN_IMPROVEMENT 이상 낮아야 한다."""
     limits = list(baselines.values())
     if incumbent is not None:
-        limits.append(incumbent)
+        # 14일 표본의 우연한 차이로 운영 모델이 바뀌지 않게 한다.
+        limits.append(incumbent * (1 - MIN_IMPROVEMENT))
     return bool(
         limits
         and all(math.isfinite(v) and v >= 0 for v in [candidate, *limits])
@@ -452,12 +456,7 @@ def _log_and_register(
                 f"runs:/{run.info.run_id}/model", model_name
             )
             if promote:
-                MlflowClient().transition_model_version_stage(
-                    name=model_name,
-                    version=version.version,
-                    stage="Production",
-                    archive_existing_versions=True,
-                )
+                registry.set_production(MlflowClient(), model_name, version.version)
             result.update(promoted=promote, version=str(version.version))
         return result
 

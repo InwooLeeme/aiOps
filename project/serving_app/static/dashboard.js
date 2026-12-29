@@ -43,7 +43,7 @@ function renderGate(trained) {
   const registered=state.models?.versions?.find(v=>String(v.version)===String(trained.version));
   const period={validation_start:trained.validation_start ?? registered?.validation_start,validation_end:trained.validation_end ?? registered?.validation_end};
   const rows=[["후보 모델",scores?.model],["기존 운영 모델",scores?.incumbent],["전날 발전량 유지",scores?.persistence],["최근 7일 평균",scores?.weekly_mean]];
-  $("gate-comparison").innerHTML=`<div class="gate-heading"><div><h3>동일 기간 검증 비교</h3><p>${escapeHtml(validationPeriod(period))} · 낮을수록 좋음</p></div>${pill(trainingOutcome(trained),trained.promoted || trained.status === "demo_verified" ? "ok" : "warn")}</div><div class="table-wrap"><table><thead><tr><th>비교 대상</th><th>RMSE · 승격 기준</th><th>WAPE · 보조 지표</th></tr></thead><tbody>${rows.map(([name,score])=>`<tr><td>${escapeHtml(name)}</td><td>${energy(score?.rmse)}</td><td>${wapeText(score?.wape_pct)}</td></tr>`).join("")}</tbody></table></div><p class="inline-note">후보 RMSE가 기존 모델과 두 기준 예측보다 모두 낮아야 검증을 통과합니다.${trained.reason ? ` ${escapeHtml(trained.reason)}` : ""}</p>`;
+  $("gate-comparison").innerHTML=`<div class="gate-heading"><div><h3>동일 기간 검증 비교</h3><p>${escapeHtml(validationPeriod(period))} · 낮을수록 좋음</p></div>${pill(trainingOutcome(trained),trained.promoted || trained.status === "demo_verified" ? "ok" : "warn")}</div><div class="table-wrap"><table><thead><tr><th>비교 대상</th><th>RMSE · 승격 기준</th><th>WAPE · 보조 지표</th></tr></thead><tbody>${rows.map(([name,score])=>`<tr><td>${escapeHtml(name)}</td><td>${energy(score?.rmse)}</td><td>${wapeText(score?.wape_pct)}</td></tr>`).join("")}</tbody></table></div><p class="inline-note">후보 RMSE가 두 기준 예측보다 낮고 기존 모델보다 5% 이상 낮아야 검증을 통과합니다.${trained.reason ? ` ${escapeHtml(trained.reason)}` : ""}</p>`;
 }
 function renderMonitoringSummary(check) {
   const label=check.status === "threshold_unavailable" ? "기준 확인 필요" : !check.count ? "관측 대기" : !check.ready ? "관측 누적 중" : check.status === "performance_degraded" ? "성능 저하" : "정상 범위";
@@ -228,7 +228,7 @@ async function loadEvents() {
   $("recent-events").innerHTML = events.length ? events.slice(0,6).map((e)=>`<div class="event ${e.level === "WARNING" ? "warn" : ""}"><span class="event-icon" aria-hidden="true">${e.level === "WARNING" ? "!" : "i"}</span><div><p>${escapeHtml(e.message)}</p><small>${escapeHtml(relativeTime(e.timestamp))}</small></div></div>`).join("") : '<p class="empty">아직 기록된 이벤트가 없습니다.<br>Simulation 탭에서 정상·드리프트 배치를 실행해보세요.</p>';
 }
 function trainingOutcome(trained) {
-  return ({promoted:"운영 모델 교체 완료",demo_verified:"시연 후보 검증 통과",gate_rejected:"검증 게이트 미통과",activation_failed:"모델 활성화 실패",failed:"학습 실패",blocked:"재학습 조건 미충족"})[trained?.status] ?? "재학습 결과 확인 필요";
+  return ({promoted:"운영 모델 교체 완료",demo_verified:"시연 후보 검증 통과",gate_rejected:"검증 게이트 미통과",activation_failed:"모델 활성화 실패",cooldown:"재학습 대기 기간",failed:"학습 실패",blocked:"재학습 조건 미충족"})[trained?.status] ?? "재학습 결과 확인 필요";
 }
 function renderPipeline() {
   let statuses = stages.map(()=>["idle","대기 중"]);
@@ -409,12 +409,27 @@ async function sendSimulation(scenario) {
   } catch(e){$("simulation-status").innerHTML=pill(`시뮬레이션 실패: ${e.message}`,"error",true);showResult("simulation-result",e.data ?? {detail:e.message},true);}
   finally{setBusy(false);await refreshDashboard();}
 }
+// 업로드 응답 뒤 서버에서 이어지는 재학습의 결과를 기다려 표시한다.
+async function watchTraining(feedback) {
+  for(let i=0;i<120;i++) {
+    await new Promise(resolve=>setTimeout(resolve,5000));
+    let last;
+    try {last=(await api("/predictions/recent")).last_evaluation;} catch {continue;}
+    if(last?.check && last.model_version===feedback.model_version && last.cutoff_timestamp===feedback.cutoff_timestamp) {
+      const trained=last.check.retraining;
+      $("upload-status").innerHTML=pill(`재학습 종료 · ${trainingOutcome(trained)}`,trained?.promoted ? "ok" : "warn",true)+(trained?.reason ? `<p class="inline-note">${escapeHtml(trained.reason)}</p>` : "");
+      await refreshDashboard();return;
+    }
+  }
+  $("upload-status").innerHTML=pill("재학습 결과를 아직 받지 못했습니다. 대시보드의 최근 이벤트를 확인하세요.","warn");
+}
 async function upload() {
   const file=$("upload-input").files[0];if(!file){$("upload-status").innerHTML=pill("CSV 파일을 먼저 선택하세요.","warn");return;}
   const form=new FormData();form.append("file",file);$("upload-file").disabled=true;$("upload-status").innerHTML=pill("업로드 중…");
   try {
     const data=await api("/data/upload",{method:"POST",body:form});
     $("upload-status").innerHTML=pill(`업로드 완료 · ${data.filename} (${number(data.rows)}행) · 예측 ${number(data.feedback?.matched ?? 0)}건에 실제값 연결${data.feedback?.status === "busy" ? " · 평가 대기: 작업 종료 후 다시 업로드하세요" : ""}`,"ok",true);
+    if(data.feedback?.status === "training"){$("upload-status").innerHTML+=` ${pill("성능 저하 감지 · 재학습 진행 중","warn")}`;watchTraining(data.feedback);}
     if(data.feedback?.message){$("upload-status").innerHTML+=` ${pill(data.feedback.message,"warn")}`;}
     if(data.feedback?.check?.retraining){$("upload-status").innerHTML+=` ${pill(trainingOutcome(data.feedback.check.retraining),data.feedback.check.retraining.promoted ? "ok" : "warn")}`;}
     await loadDataset(true);await refreshDashboard();
