@@ -14,7 +14,7 @@ from daily_helpers import daily_rows as hourly_rows
 from data.daily_features import SolarScaler, decode_csv
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
-from serving_app import model_loader
+from serving_app import model_loader, registry
 from serving_app.main import app
 from serving_app.routers import predict
 from test_prediction_api import csv_bytes
@@ -222,9 +222,31 @@ class PromotionTests(unittest.TestCase):
                     f"runs:/{run.info.run_id}/model", self.name
                 )
                 self.models.append(version)
-        self.client.transition_model_version_stage(self.name, "1", "Production")
+        registry.set_production(self.client, self.name, "1")
         self.incumbent = model_loader._load_from_mlflow()
         self.enterContext(patch.object(model_loader, "_model_cache", self.incumbent))
+
+    def stage(self, name, version):
+        return registry.stage_label(
+            self.client.get_model_version(name, version),
+            registry.production_version(self.client, name),
+        )
+
+    def test_legacy_stage_is_used_until_an_alias_exists(self):
+        self.client.delete_registered_model_alias(self.name, "production")
+        self.assertIsNone(registry.production_version(self.client, self.name))
+        self.client.transition_model_version_stage(self.name, "1", "Production")
+        legacy = registry.production_version(self.client, self.name)
+        self.assertEqual(str(legacy.version), "1")
+        self.assertEqual(model_loader._load_from_mlflow().registry_version, "1")
+        model_loader.promote_candidate("2", self.incumbent, self.sequence)
+        # 예전 stage가 v1에 남아 있어도 alias가 우선한다.
+        self.assertEqual(self.stage(self.name, "2"), "Production")
+        self.assertEqual(self.stage(self.name, "1"), "Archived")
+        self.assertEqual(model_loader._load_from_mlflow().registry_version, "2")
+
+    def test_missing_model_has_no_production(self):
+        self.assertIsNone(registry.production_version(self.client, "unknown"))
 
     def test_candidate_is_loaded_smoked_promoted_and_served_as_same_version(self):
         self.assertTrue(
@@ -235,12 +257,8 @@ class PromotionTests(unittest.TestCase):
         self.assertEqual(result.registry_version, "2")
         self.assertIs(model_loader.get_model(), result)
         self.assertAlmostEqual(result.predict_one(self.sequence), 6.5)
-        self.assertEqual(
-            self.client.get_model_version(self.name, "2").current_stage, "Production"
-        )
-        self.assertEqual(
-            self.client.get_model_version(self.name, "1").current_stage, "Archived"
-        )
+        self.assertEqual(self.stage(self.name, "2"), "Production")
+        self.assertEqual(self.stage(self.name, "1"), "Archived")
 
     def test_corrupt_candidate_keeps_production_and_serving_cache(self):
         self.assertTrue(
@@ -253,12 +271,8 @@ class PromotionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "artifact"):
             model_loader.promote_candidate("2", self.incumbent, self.sequence)
         self.assertIs(model_loader.get_model(), self.incumbent)
-        self.assertEqual(
-            self.client.get_model_version(self.name, "1").current_stage, "Production"
-        )
-        self.assertEqual(
-            self.client.get_model_version(self.name, "2").current_stage, "None"
-        )
+        self.assertEqual(self.stage(self.name, "1"), "Production")
+        self.assertEqual(self.stage(self.name, "2"), "None")
 
     def test_candidate_smoke_failure_keeps_production(self):
         self.assertTrue(
@@ -267,21 +281,17 @@ class PromotionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             model_loader.promote_candidate("2", self.incumbent, self.sequence[:1])
         self.assertIs(model_loader.get_model(), self.incumbent)
-        self.assertEqual(
-            self.client.get_model_version(self.name, "1").current_stage, "Production"
-        )
+        self.assertEqual(self.stage(self.name, "1"), "Production")
 
     def test_external_production_change_blocks_stale_training_result(self):
         self.assertTrue(
             hasattr(model_loader, "promote_candidate"), "기존 운영 버전 확인 필요"
         )
-        self.client.transition_model_version_stage(self.name, "1", "Archived")
+        self.client.delete_registered_model_alias(self.name, registry.PRODUCTION_ALIAS)
         with self.assertRaisesRegex(ValueError, "변경"):
             model_loader.promote_candidate("2", self.incumbent, self.sequence)
         self.assertIs(model_loader.get_model(), self.incumbent)
-        self.assertEqual(
-            self.client.get_model_version(self.name, "2").current_stage, "None"
-        )
+        self.assertEqual(self.stage(self.name, "2"), "None")
 
     def test_batch_promotion_changes_next_prediction_and_resets_monitoring(self):
         rows = hourly_rows(120, "2024-01-01T00:00:00")
@@ -352,11 +362,9 @@ class PromotionTests(unittest.TestCase):
         )
         model_loader.verify_demo_candidate(version, self.incumbent, self.sequence)
         self.assertIs(model_loader.get_model(), self.incumbent)
+        self.assertEqual(self.stage(self.name, "1"), "Production")
         self.assertEqual(
-            self.client.get_model_version(self.name, "1").current_stage, "Production"
-        )
-        self.assertEqual(
-            self.client.get_model_version(DEMO_MODEL_NAME, version).current_stage,
+            self.stage(DEMO_MODEL_NAME, version),
             "None",
         )
 
@@ -368,9 +376,7 @@ class PromotionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "시연"):
             model_loader.promote_candidate(version, self.incumbent, self.sequence)
         self.assertIs(model_loader.get_model(), self.incumbent)
-        self.assertEqual(
-            self.client.get_model_version(self.name, "1").current_stage, "Production"
-        )
+        self.assertEqual(self.stage(self.name, "1"), "Production")
 
     def test_deferred_registration_never_promotes_until_activation(self):
         import numpy as np
@@ -409,14 +415,12 @@ class PromotionTests(unittest.TestCase):
             self.assertFalse(result["promoted"])
             self.assertEqual(result["gate_passed"], passed)
             self.assertEqual(
-                self.client.get_model_version(self.name, "1").current_stage,
+                self.stage(self.name, "1"),
                 "Production",
             )
             if passed:
                 self.assertEqual(
-                    self.client.get_model_version(
-                        self.name, result["version"]
-                    ).current_stage,
+                    self.stage(self.name, result["version"]),
                     "None",
                 )
             else:

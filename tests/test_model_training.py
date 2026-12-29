@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "project"))
 
 import numpy as np
 from data.daily_features import FEATURE_COLUMNS, SEQ_LEN, SolarScaler
-from serving_app import model_loader
+from serving_app import model_loader, registry
 from serving_app.lstm_model import build_model
 from serving_app.train_and_register import (
     _predictions,
@@ -105,6 +105,9 @@ class ModelTrainingTests(unittest.TestCase):
         self.assertFalse(passes_gate(float("nan"), {"persistence": 1.0}))
         self.assertFalse(passes_gate(0.1, {"persistence": float("nan")}))
         self.assertFalse(passes_gate(0.9, {"persistence": 1.0}, incumbent=0.8))
+        # 기존 모델보다 5% 이상 좋아야 교체한다.
+        self.assertFalse(passes_gate(96, {"persistence": 200}, incumbent=100))
+        self.assertTrue(passes_gate(94, {"persistence": 200}, incumbent=100))
 
     def test_metrics_report_daytime_proxy_without_hiding_night_errors(self):
         result = evaluate_predictions(
@@ -201,9 +204,7 @@ class ModelTrainingTests(unittest.TestCase):
                     version = mlflow.register_model(
                         f"runs:/{run.info.run_id}/model", MODEL_NAME
                     )
-                MlflowClient().transition_model_version_stage(
-                    MODEL_NAME, version.version, "Production"
-                )
+                registry.set_production(MlflowClient(), MODEL_NAME, version.version)
                 with (
                     patch.dict(os.environ, {"MLFLOW_TRACKING_URI": uri}),
                     patch.object(model_loader, "LOCAL_BUNDLE_DIR", root / "missing"),

@@ -128,7 +128,10 @@ WAPE 기준이 없는 기존 모델은 이전 기준(검증 RMSE × 1.5)을 계�
 재학습에는 최소 90일 관측이 필요하며 최근 365일을 사용합니다.
 마지막 14일은 최종 검증, 그 직전 28일은 후보 선택, 그 이전은 학습입니다.
 최종 검증 날짜가 기존 모델의 학습·선택·검증 종료 이후여야 합니다.
-후보가 같은 날짜의 기존 모델·전날 유지·7일 평균보다 모두 우수해야 승격합니다.
+후보 RMSE가 같은 날짜의 전날 유지·7일 평균보다 낮고, 기존 모델보다 **5% 이상** 낮아야 승격합니다.
+게이트에서 탈락하면 새 관측이 7일 쌓일 때까지 다시 학습하지 않습니다.
+업로드로 시작한 재학습은 별도 스레드에서 실행하며, 업로드 응답은 `feedback.status=training`으로 바로 돌아옵니다.
+결과는 대시보드와 `GET /predictions/recent`의 `last_evaluation`에서 확인합니다.
 후보 번들을 로딩하고 실제 추론까지 확인한 뒤 Production과 서빙 캐시를 교체합니다.
 
 같은 모델·관측 종료 날짜를 중복 평가하지 않습니다. 이력 부족·학습 실패·활성화 실패는
@@ -145,7 +148,9 @@ MODEL_SOURCE=mlflow LOADING_MODE=eager uv run uvicorn \
 uv run mlflow ui --backend-store-uri sqlite:///project/runtime/mlflow.db --port 5001
 ```
 
-모델 이름은 **JejuSolarDailyPredictor**입니다. 시간별 `JejuSolarPredictor`와 분리합니다.
+모델 이름은 **JejuSolarDailyPredictor**이고 운영 버전은 MLflow alias `production`으로 지정합니다.
+alias가 없는 기존 저장소는 예전 `Production` stage를 읽으며, 다음 승격부터 alias를 사용합니다.
+ 시간별 `JejuSolarPredictor`와 분리합니다.
 로컬 번들은 `serving_app/models/solar-daily/`이며 모델·스케일러·메타데이터의 해시,
 입력 길이·특징·일별 대상 계약을 확인합니다. 시간별 번들은 재사용하지 않습니다.
 외부 명령으로 승격한 경우 서버를 재시작합니다. 자동 재학습은 즉시 캐시까지 교체합니다.
@@ -165,7 +170,7 @@ Dashboard의 Simulation에서 정상/드리프트 배치를 실행합니다. 기
 서버를 멈추고 이전 버전을 다시 Production으로 지정한 뒤 시작합니다. `"1"`은 되돌릴 버전입니다.
 
 ```bash
-uv run python -c 'from mlflow import MlflowClient; MlflowClient("sqlite:///project/runtime/mlflow.db").transition_model_version_stage("JejuSolarDailyPredictor", "1", "Production", archive_existing_versions=True)'
+uv run python -c 'from mlflow import MlflowClient; MlflowClient("sqlite:///project/runtime/mlflow.db").set_registered_model_alias("JejuSolarDailyPredictor", "production", "1")'
 ```
 
 ```bash
@@ -202,7 +207,10 @@ docker compose -f project/serving_app/docker-compose.yml logs -f serving-app
 기존 시간별 모델이 있는 볼륨도 일별 모델 이름·예측 DB·시연 로그가 분리되어 공존합니다.
 업로드 폴더는 호스트와 공유하고 MLflow와 이력은 `solar-runtime`에 보존합니다.
 호스트 DB에는 호스트 경로가 있으므로 컨테이너에 DB 파일만 복사하지 마세요.
-`docker compose down -v`는 저장 볼륨까지 삭제합니다.
+컨테이너는 업로드 폴더 소유자의 권한으로 실행합니다(소유자가 root이면 UID 1000).
+`/health`는 서버 응답 여부, `/ready`는 예측 모델이 준비됐는지(아니면 503)를 알려 줍니다.
+운영 로그는 5MB씩 최대 4개, 요청 로그는 5MB씩 2개, 서버가 이름을 붙인 업로드는 최근 30개만 보관합니다.
+직접 넣어 둔 CSV는 지우지 않습니다. `docker compose down -v`는 저장 볼륨까지 삭제합니다.
 
 `MODEL_SOURCE=local`도 지원하며 로컬 일별 번들이 없으면 `runtime/bootstrap-solar-daily`에 준비합니다.
 이 모드에서는 운영 자동 재학습이 차단됩니다. API 요청 지표는 실제 요청의 시간 단위를 유지합니다.

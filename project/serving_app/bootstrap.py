@@ -6,10 +6,9 @@ from pathlib import Path
 
 from data import storage
 from data.daily_features import load_rows, sample_windows
-from mlflow.exceptions import MlflowException
 from mlflow.tracking import MlflowClient
 
-from serving_app import model_loader
+from serving_app import model_loader, registry
 from serving_app.config import MODEL_NAME, RUNTIME_DIR
 from serving_app.tracking import configure_tracking
 from serving_app.train_and_register import train_and_register, train_local
@@ -36,13 +35,7 @@ def prepare_service():
         raise ValueError("MODEL_SOURCE는 local 또는 mlflow여야 합니다")
     configure_tracking()
     client = MlflowClient()
-    try:
-        versions = client.get_latest_versions(MODEL_NAME, ["Production"])
-    except MlflowException as exc:
-        if exc.error_code != "RESOURCE_DOES_NOT_EXIST":
-            raise
-        versions = []
-    if any(v.current_stage == "Production" for v in versions):
+    if registry.production_version(client, MODEL_NAME):
         logger.info("[초기 준비] 기존 Production 모델 재사용")
         return {"status": "existing", "source": "mlflow"}
     # 같은 스냅샷으로 학습 및 후보 로딩 검증을 수행한다.
@@ -60,10 +53,10 @@ def prepare_service():
     window, _ = next(sample_windows(rows))
     candidate.predict_one(window)
     # 단일 프로세스 구성에서도 외부 등록이 있었다면 기존 운영 모델을 보존한다.
-    if client.get_latest_versions(MODEL_NAME, ["Production"]):
+    if registry.production_version(client, MODEL_NAME):
         raise ValueError(
             "초기 준비 중 Production 모델이 생성되었습니다. 다시 시작하세요"
         )
-    client.transition_model_version_stage(MODEL_NAME, result["version"], "Production")
+    registry.set_production(client, MODEL_NAME, result["version"])
     logger.info("[초기 준비] Production v%s 준비 완료", result["version"])
     return {**result, "status": "prepared", "promoted": True, "source": "mlflow"}
