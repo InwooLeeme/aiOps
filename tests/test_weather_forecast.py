@@ -6,7 +6,7 @@ import unittest
 from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "project"))
 import numpy as np
@@ -181,6 +181,55 @@ class WeatherForecastTests(unittest.TestCase):
         self.assertEqual(list(points), ["2030-01-15"])
         self.assertAlmostEqual(points["2030-01-15"]["forecast_radiation"], 8.64)
         self.assertEqual(points["2030-01-15"]["forecast_cloud_cover"], 5.0)
+
+    def test_long_periods_are_split_without_gaps_or_overlap(self):
+        chunks = weather.date_chunks("2024-01-01", "2024-12-31")
+        self.assertEqual(chunks[0], ("2024-01-01", "2024-03-30"))
+        self.assertEqual(chunks[-1][1], "2024-12-31")
+        for (_, end), (start, _) in zip(chunks, chunks[1:], strict=False):
+            self.assertEqual(weather.next_day(end), start)
+        self.assertEqual(
+            weather.date_chunks("2024-01-01", "2024-01-01", 1),
+            [("2024-01-01", "2024-01-01")],
+        )
+        with self.assertRaises(ValueError):
+            weather.date_chunks("2024-01-02", "2024-01-01")
+
+    def test_temporary_failures_are_retried_but_bad_requests_are_not(self):
+        import requests
+
+        bad = requests.HTTPError(response=Mock(status_code=400))
+        with patch.object(weather.time, "sleep") as sleep:
+            fetch = Mock(side_effect=[requests.Timeout(), {"ok": 1}])
+            self.assertEqual(weather.with_retry(fetch, "a"), {"ok": 1})
+            self.assertEqual(sleep.call_count, 1)
+            fetch = Mock(side_effect=bad)
+            with self.assertRaises(requests.HTTPError):
+                weather.with_retry(fetch)
+            self.assertEqual(fetch.call_count, 1)
+
+    def test_download_saves_each_part_and_resumes(self):
+        sys.path.insert(0, str(Path(weather.__file__).parents[1] / "scripts"))
+        import fetch_weather_forecast as script
+        import requests
+
+        def days(start, end, url):
+            return {day: POINT for day, _ in weather.date_chunks(start, end, 1)}
+
+        period = ["--start", "2030-01-01", "--end", "2030-04-30"]
+        failing = [days("2030-01-01", "2030-03-31", ""), requests.Timeout()]
+        with (
+            patch.object(weather, "fetch_daily", side_effect=failing),
+            patch.object(weather, "with_retry", side_effect=lambda f, *a: f(*a)),
+            self.assertRaises(requests.Timeout),
+        ):
+            script.main(period)
+        self.assertEqual(len(weather.read_csv(self.live)), 90)
+        with patch.object(weather, "fetch_daily", side_effect=days) as fetch:
+            script.main(period)
+        self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(fetch.call_args.args[:2], ("2030-04-01", "2030-04-30"))
+        self.assertEqual(len(weather.read_csv(self.live)), 120)
 
     def test_scheduler_fetches_today_once_and_waits_when_unavailable(self):
         (self.root / "solar_a.csv").write_bytes(csv_bytes(self.rows[:14]))

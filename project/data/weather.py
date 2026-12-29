@@ -7,6 +7,7 @@ import csv
 import math
 import os
 import threading
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -28,6 +29,7 @@ FORECAST_FEATURES = FORECAST_COLUMNS + [f"{c}_x_capacity" for c in FORECAST_COLU
 LIVE_URL = "https://api.open-meteo.com/v1/forecast"
 HISTORICAL_URL = "https://historical-forecast-api.open-meteo.com/v1/forecast"
 DAY_AHEAD_URL = "https://previous-runs-api.open-meteo.com/v1/forecast"
+CHUNK_DAYS = 90
 _cache = {}
 _write_lock = threading.Lock()
 
@@ -65,6 +67,35 @@ def lookup(timestamp) -> dict | None:
 def feature_vector(point: dict, capacity_mw: float) -> list[float]:
     values = [float(point[column]) for column in FORECAST_COLUMNS]
     return values + [value * float(capacity_mw) for value in values]
+
+
+def date_chunks(start: str, end: str, days: int = CHUNK_DAYS) -> list[tuple[str, str]]:
+    """긴 기간을 한 번에 요청하면 시간이 초과되므로 days일씩 나눈다."""
+    first = datetime.fromisoformat(start).date()
+    last = datetime.fromisoformat(end).date()
+    if first > last:
+        raise ValueError("시작 날짜가 종료 날짜보다 늦습니다")
+    chunks = []
+    while first <= last:
+        until = min(first + timedelta(days=days - 1), last)
+        chunks.append((first.isoformat(), until.isoformat()))
+        first = until + timedelta(days=1)
+    return chunks
+
+
+def with_retry(fetch, *args, attempts: int = 4, wait: float = 15):
+    """일시적인 통신 오류는 간격을 늘려 다시 시도한다. 잘못된 요청은 바로 멈춘다."""
+    import requests
+
+    for attempt in range(1, attempts + 1):
+        try:
+            return fetch(*args)
+        except requests.RequestException as exc:
+            status = getattr(exc.response, "status_code", None)
+            temporary = status is None or status == 429 or status >= 500
+            if not temporary or attempt == attempts:
+                raise
+            time.sleep(wait * attempt)
 
 
 def _request(url: str, start: str, end: str, **params) -> dict:

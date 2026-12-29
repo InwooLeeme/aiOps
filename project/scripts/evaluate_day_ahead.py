@@ -25,12 +25,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if not args.csv.is_file():
         points = {}
-        for month in range(1, 13):
-            last = 31 if month in (1, 3, 5, 7, 8, 10, 12) else 30
-            last = 29 if month == 2 else last
-            points |= weather.fetch_day_ahead(
-                f"2024-{month:02d}-01", f"2024-{month:02d}-{last}"
-            )
+        for start, end in weather.date_chunks("2024-01-01", "2024-12-31"):
+            points |= weather.with_retry(weather.fetch_day_ahead, start, end)
+            print(f"{start} ~ {end} 예보 받음", file=sys.stderr, flush=True)
         if not points:
             raise SystemExit("하루 전 예보를 받지 못했습니다")
         weather.write_csv(args.csv, points)
