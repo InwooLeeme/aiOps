@@ -15,6 +15,7 @@ from data import weather
 from data.daily_features import load_rows
 from serving_app import config, diagnosis, fallback, forecasts, model_loader
 from serving_app.monitoring.retrain_trigger import check_and_trigger
+from serving_app.reference import fit_weights
 
 DATA = Path(__file__).resolve().parents[1] / "project/data"
 
@@ -23,10 +24,12 @@ class DiagnosisTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.rows = load_rows(DATA / "aggregated/jeju_solar_daily_2019_2024.csv")
-        samples = fallback.samples(cls.rows)
+        cls.weights = fit_weights([r for r in cls.rows if r["timestamp"] < "2023"])
+        samples = fallback.samples(cls.rows, cls.weights)
         cls.forecast = fallback.fit(
-            [s for s in samples if s[0] < "2023"],
-            [s for s in samples if "2023-01" <= s[0] < "2023-07"],
+            [s for s in samples if s.timestamp < "2023"],
+            [s for s in samples if "2023-01" <= s.timestamp < "2023-07"],
+            cls.weights,
         )
         reference = diagnosis.fit(cls.rows, cls.forecast, "2023-01-01", "2024-01-01")
         json.dumps(reference, allow_nan=False)
@@ -36,7 +39,8 @@ class DiagnosisTests(unittest.TestCase):
         """예비 모델의 예측을 예측값으로 쓰는 14건."""
         first = datetime.fromisoformat(start)
         wanted = {(first + timedelta(days=i)).isoformat() for i in range(days)}
-        data = [s for s in fallback.samples(rows) if s[0] in wanted]
+        samples = fallback.samples(rows, self.weights)
+        data = [s for s in samples if s.timestamp in wanted]
         self.assertEqual(len(data), days)
         return [{**r, "kind": kind} for r in self.forecast.records(data)]
 
@@ -91,7 +95,12 @@ class DiagnosisTests(unittest.TestCase):
         )
 
     def test_real_2024_level_change_is_reported(self):
-        result = self.diagnose(self.window(self.rows, "2024-09-01"))
+        # 발전량이 줄기 전 수준으로 예측하던 모델을 가정한다.
+        records = [
+            {**r, "predicted": r["actual"] * 1.4}
+            for r in self.window(self.rows, "2024-09-01")
+        ]
+        result = self.diagnose(records)
         self.assertEqual(result["cause"], "generation_shortfall")
         self.assertLess(result["evidence"]["generation_level_pct"], -20)
 
