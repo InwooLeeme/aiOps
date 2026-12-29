@@ -81,13 +81,18 @@ def samples(
     reference,
     version: int = VERSION,
     scope: CapacityScope = NO_SCOPE,
+    lookup=None,
 ) -> list[Sample]:
-    """대상일의 설비용량과 관측은 쓰지 않고 그 전날까지의 값만 쓴다."""
+    """대상일의 설비용량과 관측은 쓰지 않고 그 전날까지의 값만 쓴다.
+
+    lookup을 주면 저장된 학습용 예보 대신 그 예보를 쓴다.
+    """
     levels = GenerationLevel(rows, reference, scope)
     result, capacity, known_at = [], None, None
     for row in sorted(rows, key=lambda r: r["timestamp"]):
         stamp = parse_timestamp(row["timestamp"])
-        forecast = forecast_for(row["timestamp"], version)
+        stamp_text = row["timestamp"]
+        forecast = lookup(stamp_text) if lookup else forecast_for(stamp_text, version)
         fresh = known_at and (stamp - known_at).days <= MAX_CAPACITY_AGE_DAYS
         if fresh and forecast and row["generation_mwh"] is not None:
             result.append(

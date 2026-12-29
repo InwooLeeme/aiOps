@@ -29,6 +29,8 @@ class SimulationTests(unittest.TestCase):
         self.rows = hourly_rows(120, "2024-02-01T00:00:00")
         for r in self.rows:
             r["generation_mwh"] = 100.0
+            # 이용률 8%가 10MWh가 되는 용량. 드리프트에서는 모든 날이 10이 된다.
+            r["capacity_mw"] = 10 / (24 * 0.08)
         self.path = self.root / "solar.csv"
         self.path.write_bytes(csv_bytes(self.rows))
         self.model = SimpleNamespace(
@@ -38,7 +40,7 @@ class SimulationTests(unittest.TestCase):
                 "validation_end": "2023-11-30T00:00:00",
                 "drift_threshold_mwh": 10.0,
             },
-            predict_one=lambda w: w[-1]["generation_mwh"],
+            predict_one=lambda w: 100.0,
         )
         for ctx in (
             patch.dict(os.environ, MODEL_SOURCE="mlflow", LOADING_MODE="lazy"),
@@ -88,8 +90,7 @@ class SimulationTests(unittest.TestCase):
         history = self.train.call_args.args[0]
         self.assertEqual(history[-1]["timestamp"], "2024-05-14T00:00:00")
         by_time = {r["timestamp"]: r for r in history}
-        self.assertEqual(by_time["2024-05-04T00:00:00"]["generation_mwh"], 100)
-        self.assertEqual(by_time["2024-05-05T00:00:00"]["generation_mwh"], 10)
+        self.assertAlmostEqual(by_time["2024-05-04T00:00:00"]["generation_mwh"], 10)
         self.assertTrue(self.train.call_args.kwargs["metadata_extra"]["simulation"])
         self.assertEqual(self.client.get("/simulation/status").json(), result)
         self.assertEqual(self.client.get("/metrics/summary").json()["request_count"], 2)
@@ -301,13 +302,13 @@ class SimulationTests(unittest.TestCase):
 
     def test_curtailment_preserves_missing_and_night_and_source(self):
         self.rows[0]["generation_mwh"] = None
+        self.rows[1]["generation_mwh"] = 7.0
+        self.rows[2]["capacity_mw"] = None
         before = copy.deepcopy(self.rows)
         changed = inject_curtailment(self.rows)
         self.assertIsNone(changed[0]["generation_mwh"])
-        self.assertEqual(changed[1]["generation_mwh"], 10)
-        self.assertEqual(changed[2]["generation_mwh"], 100)
-        self.assertEqual(
-            [r["generation_mwh"] for r in changed[1:7]],
-            [10, 100, 100, 10, 100, 100],
-        )
+        # 상한보다 적게 발전한 날과 용량을 모르는 날은 그대로 둔다.
+        self.assertEqual(changed[1]["generation_mwh"], 7.0)
+        self.assertEqual(changed[2]["generation_mwh"], 100.0)
+        self.assertAlmostEqual(changed[3]["generation_mwh"], 10.0)
         self.assertEqual(self.rows, before)

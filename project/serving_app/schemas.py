@@ -74,7 +74,7 @@ class BatchTestResponse(BaseModel):
 class SimulationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     scenario: Literal["normal", "drift"]
-    start_timestamp: str = "2024-07-21T00:00:00"
+    start_timestamp: str = "2024-04-28T00:00:00"
 
     @field_validator("start_timestamp")
     @classmethod

@@ -25,6 +25,8 @@ FORECAST_CSV = Path(__file__).resolve().parent / "weather" / "jeju_forecast_dail
 # 새로 받은 예보는 저장소 파일을 고치지 않고 실행 폴더에 쌓는다.
 LIVE_CSV = Path(__file__).resolve().parents[1] / "runtime" / "weather_forecast.csv"
 REGION_CSV = FORECAST_CSV.with_name("jeju_region_forecast_daily.csv")
+# 24시간 전에 발표된 예보. 학습에는 쓰지 않고 감지 기준을 정할 때만 쓴다.
+DAY_AHEAD_REGION_CSV = FORECAST_CSV.with_name("jeju_region_day_ahead_2024.csv")
 LIVE_REGION_CSV = LIVE_CSV.with_name("weather_region_forecast.csv")
 # 컬럼: (Open-Meteo 일별 변수, 저장 단위로 바꾸는 배율, 허용 범위)
 SOURCES = {
@@ -79,6 +81,10 @@ def lookup_region(timestamp) -> dict | None:
     """제주 6개 지점 평균 예보."""
     day = str(timestamp)[:10]
     return _cached(REGION_CSV).get(day) or _cached(LIVE_REGION_CSV).get(day)
+
+
+def lookup_day_ahead(timestamp) -> dict | None:
+    return _cached(DAY_AHEAD_REGION_CSV).get(str(timestamp)[:10])
 
 
 def feature_vector(point: dict, capacity_mw: float) -> list[float]:

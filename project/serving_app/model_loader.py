@@ -10,8 +10,9 @@ from threading import RLock
 from data import weather
 from data.daily_features import ALL_FEATURES, FEATURE_COLUMNS, SEQ_LEN, SolarScaler
 
-from serving_app import registry
+from serving_app import regional, registry
 from serving_app.config import DEMO_MODEL_NAME, MODEL_DIR, MODEL_NAME
+from serving_app.fallback import FallbackModel
 
 LOCAL_BUNDLE_DIR = MODEL_DIR / "solar-daily"
 _model_cache = None
@@ -68,6 +69,26 @@ class LoadedModel:
         self.version = version
         self.registry_version = registry_version
         self.metadata = metadata or {}
+        self.regional = None
+        if regional.is_regional(self.metadata):
+            self.regional = FallbackModel.from_metadata(self.metadata)
+            if self.regional is None:
+                raise ValueError("지역 모델의 가중치가 metadata에 없습니다")
+
+    @property
+    def uses_forecast(self) -> bool:
+        return self.regional is not None or self.scaler.uses_forecast
+
+    def lookup_forecast(self, timestamp) -> dict | None:
+        """이 모델이 쓰는 지점의 저장된 예보."""
+        if self.regional:
+            return self.regional.forecast(timestamp)
+        return weather.lookup(timestamp)
+
+    def ensure_forecast(self, timestamp) -> dict | None:
+        if self.regional and self.regional.version >= 3:
+            return weather.ensure_region(timestamp)
+        return weather.ensure(timestamp)
 
     def predict_one(self, sequence: list[dict], forecast: dict | None = None) -> float:
         """forecast를 생략하면 저장된 대상일 예보를 찾아 쓴다."""
@@ -75,14 +96,21 @@ class LoadedModel:
 
         if len(sequence) != SEQ_LEN:
             raise ValueError(f"정확히 {SEQ_LEN}일의 입력이 필요합니다")
-        if self.scaler.uses_forecast and forecast is None:
-            day = weather.next_day(sequence[-1]["timestamp"])
-            forecast = weather.lookup(day)
+        day = weather.next_day(sequence[-1]["timestamp"])
+        if self.uses_forecast and forecast is None:
+            forecast = self.lookup_forecast(day)
             if forecast is None:
                 raise ValueError(
                     f"{day} 기상예보가 없습니다. target_forecast를 함께 보내거나 "
                     "scripts/fetch_weather_forecast.py로 예보를 받으세요"
                 )
+        if self.regional:
+            return self.regional.predict(
+                day,
+                sequence[-1]["capacity_mw"],
+                forecast,
+                self.regional.level(sequence, day),
+            )
         x = np.asarray(
             [self.scaler.transform_window(sequence, forecast)], dtype="float32"
         )
@@ -95,12 +123,19 @@ class LoadedModel:
         return max(0.0, value)
 
 
+def _checked(keras_model, *args, **kwargs) -> LoadedModel:
+    loaded = LoadedModel(keras_model, *args, **kwargs)
+    if loaded.regional:
+        regional.check_export(keras_model, loaded.regional)
+    return loaded
+
+
 def _load_from_local() -> LoadedModel:
     from tensorflow import keras
 
     scaler, metadata = read_bundle(LOCAL_BUNDLE_DIR)
     model = keras.models.load_model(LOCAL_BUNDLE_DIR / "model.keras")
-    return LoadedModel(
+    return _checked(
         model,
         scaler,
         f"solar-local-{metadata['artifact_sha256']['model.keras'][:12]}",
@@ -126,7 +161,7 @@ def _load_from_mlflow(model_name=MODEL_NAME, *, version=None) -> LoadedModel:
     directory = Path(client.download_artifacts(pinned.run_id, "bundle"))
     scaler, metadata = read_bundle(directory)
     model = mlflow.tensorflow.load_model(f"models:/{model_name}/{version}")
-    return LoadedModel(
+    return _checked(
         model, scaler, "production", registry_version=version, metadata=metadata
     )
 

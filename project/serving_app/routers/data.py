@@ -16,7 +16,7 @@ from data.storage import SAMPLE_CSV, UPLOAD_DIR, latest_upload, prune_uploads
 from fastapi import APIRouter, File, HTTPException, Request, UploadFile
 from starlette.concurrency import run_in_threadpool
 
-from serving_app import forecasts
+from serving_app import forecasts, model_loader
 
 router = APIRouter(prefix="/data")
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
@@ -72,13 +72,16 @@ def status():
 @router.get("/preview")
 def preview():
     path, rows = current_dataset()
+    # 모델마다 쓰는 예보 지점이 달라 현재 모델의 예보를 예제로 준다.
+    model = model_loader._model_cache
+    lookup = getattr(model, "lookup_forecast", weather.lookup)
     example = None
     for end in range(len(rows), SEQ_LEN - 1, -1):
         try:
             window = validate_sequence(rows[end - SEQ_LEN : end])
         except ValueError:
             continue
-        forecast = weather.lookup(weather.next_day(window[-1]["timestamp"]))
+        forecast = lookup(weather.next_day(window[-1]["timestamp"]))
         if forecast:
             # 예보 모델로 바로 실행할 수 있도록 예보가 있는 최근 구간을 우선한다.
             example = {"sequence": window, "target_forecast": forecast}

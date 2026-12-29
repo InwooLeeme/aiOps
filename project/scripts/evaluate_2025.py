@@ -47,7 +47,10 @@ def main(argv=None):
 
     past = load_rows(DATA / "aggregated" / "jeju_solar_daily_2019_2024.csv")
     keras_model, prepared, metadata, _ = _train(past, BASE_EPOCHS)
-    model = LoadedModel(keras_model, prepared["scaler"], "evaluation")
+    model = LoadedModel(
+        keras_model, prepared["scaler"], "evaluation", metadata=metadata
+    )
+    main_forecasts = region if model.regional else forecasts
     monthly_wind = {
         month: fmean(
             r["wind_speed"]
@@ -65,7 +68,8 @@ def main(argv=None):
     actual = [t["generation_mwh"] for _, t in samples]
     predictions = {
         "model": [
-            model.predict_one(w, forecasts[t["timestamp"][:10]]) for w, t in samples
+            model.predict_one(w, main_forecasts[t["timestamp"][:10]])
+            for w, t in samples
         ],
         "persistence": [w[-1]["generation_mwh"] for w, _ in samples],
         "weekly_mean": [fmean(r["generation_mwh"] for r in w[-7:]) for w, _ in samples],
@@ -80,7 +84,10 @@ def main(argv=None):
         )
         for stamp in stamps
     ]
-    result = {"scope_factor": scope.factor}
+    result = {
+        "scope_factor": scope.factor,
+        "selected_candidate": metadata["selected_candidate"],
+    }
     for name, values in predictions.items():
         scores = evaluate_predictions(actual, values, stamps)
         scores.pop("monthly")

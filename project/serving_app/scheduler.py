@@ -7,7 +7,12 @@ from datetime import timedelta
 from pathlib import Path
 
 from data import storage, weather
-from data.daily_features import SEQ_LEN, load_rows, validate_sequence
+from data.daily_features import (
+    SEQ_LEN,
+    complete_point,
+    load_rows,
+    validate_sequence,
+)
 
 from serving_app import alerts, forecasts, model_loader
 from serving_app.fallback import FallbackModel, latest_capacity
@@ -28,7 +33,11 @@ def enabled() -> bool:
 
 
 def issue_forecast(path: Path) -> dict:
-    """전날까지 14일 관측이 완전하면 오늘 예측을 저장한다. 이미 있으면 유지한다."""
+    """오늘 예측을 한 번 저장한다. 이미 있으면 유지한다.
+
+    지역 모델은 전날 관측만 완전하면, 그 밖의 모델은 전날까지 14일이 모두 완전하면
+    바로 발행한다. 아니면 0시 45분까지 기다렸다가 있는 자료로 예측한다(kind=fallback).
+    """
     now = forecasts.now_kst()
     if now.hour != 0:
         return {"status": "outside_window"}
@@ -48,16 +57,21 @@ def issue_forecast(path: Path) -> dict:
         rows = load_rows(storage.latest_upload())
         by_day = {r["timestamp"]: r for r in rows}
         capacity = latest_capacity(rows, today)
-        window = validate_sequence([by_day[day] for day in days])
+        if model.regional is None:
+            window = validate_sequence([by_day[day] for day in days])
+        elif not complete_point(by_day[days[-1]]):
+            raise ValueError("전날 관측이 완전하지 않습니다")
+        elif capacity is None:
+            raise ValueError("최근 설비용량이 없습니다")
     except (FileNotFoundError, KeyError, ValueError):
         # 결측은 채우지 않는다. 기다려도 오지 않으면 예보만 쓰는 예비 모델로 예측한다.
         backup = FallbackModel.from_metadata(model.metadata)
         if backup is None or capacity is None or now.minute < FALLBACK_MINUTE:
             return {"status": "waiting_for_data"}
-    if backup or model.scaler.uses_forecast:
-        ensure = weather.ensure
-        if backup and backup.version >= 3:
-            ensure = weather.ensure_region
+    if backup or model.uses_forecast:
+        ensure = model.ensure_forecast
+        if backup:
+            ensure = weather.ensure_region if backup.version >= 3 else weather.ensure
         try:
             if ensure(today) is None:
                 return {"status": "waiting_for_weather"}
@@ -65,9 +79,9 @@ def issue_forecast(path: Path) -> dict:
             # requests의 통신 오류는 OSError에 포함된다. 다음 확인 때 다시 받는다.
             logger.info("[자동 예측] 기상예보 받기 실패: %s", exc)
             return {"status": "waiting_for_weather"}
-    if backup:
-        level = backup.level(rows, today)
-        value = backup.predict(today, capacity, backup.forecast(today), level)
+    if direct := backup or model.regional:
+        level = direct.level(rows, today)
+        value = direct.predict(today, capacity, direct.forecast(today), level)
     else:
         value = model.predict_one(window)
     # 학습·추론 중 1시가 지났다면 save_prediction이 운영 집계에서 제외한다.
@@ -79,13 +93,13 @@ def issue_forecast(path: Path) -> dict:
         record["target_timestamp"][:10],
         record["predicted"],
         identity,
-        " (예비)" if backup else "",
+        " (관측 부족)" if backup else "",
     )
     if backup:
         alerts.notify(
             f"fallback:{today.date()}",
-            f"{today.date()} 예측을 예비 모델로 발행했습니다. "
-            "최근 14일 관측에 빠진 날이 있는지 확인하세요",
+            f"{today.date()} 예측을 관측이 부족한 상태로 발행했습니다(예비 모델). "
+            "최근 관측에 빠진 날이 있는지 확인하세요",
         )
     return {"status": "issued", "record": record}
 
