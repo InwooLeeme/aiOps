@@ -68,7 +68,7 @@ class SeasonalTests(unittest.TestCase):
         self.assertEqual(result["monthly"]["2024-01"]["mae"], 3)
         self.assertEqual(result["monthly"]["2024-03"]["n_samples"], 1)
 
-    def test_retraining_allows_missing_days_in_selection_but_not_gate(self):
+    def test_retraining_skips_missing_days_but_requires_enough_recent_answers(self):
         from types import SimpleNamespace
         from unittest.mock import patch
 
@@ -97,10 +97,21 @@ class SeasonalTests(unittest.TestCase):
                 selection_gap, incumbent=incumbent, epochs=1, promote=False
             )
             self.assertEqual(result["metrics"]["validation"]["model"]["n_samples"], 14)
+            # 빠진 날 뒤 14일은 예측할 수 없으므로 그 앞의 정답으로 검증한다.
             gate_gap = [r for r in source if r["timestamp"] != "2024-04-25T00:00:00"]
-            with self.assertRaises(ValueError):
+            result = training.fine_tune(
+                gate_gap, incumbent=incumbent, epochs=1, promote=False
+            )
+            self.assertEqual(result["metrics"]["validation"]["model"]["n_samples"], 14)
+            self.assertEqual(result["validation_end"], "2024-04-24T00:00:00")
+            self.assertLess(result["selection_end"], result["validation_start"])
+            missing = {f"2024-{day}T00:00:00" for day in ("03-20", "04-03", "04-17")}
+            with self.assertRaisesRegex(ValueError, "정답 14건"):
                 training.fine_tune(
-                    gate_gap, incumbent=incumbent, epochs=1, promote=False
+                    [r for r in source if r["timestamp"] not in missing],
+                    incumbent=incumbent,
+                    epochs=1,
+                    promote=False,
                 )
 
     def test_retraining_early_stop_never_uses_final_gate_targets(self):
