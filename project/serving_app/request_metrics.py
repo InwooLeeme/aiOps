@@ -9,7 +9,7 @@ from pathlib import Path
 
 from fastapi import Request
 
-from serving_app.config import LOG_DIR
+from serving_app.config import LOG_DIR, LOG_MAX_BYTES
 
 WINDOWS = {"5m": 300, "1h": 3600, "6h": 21600, "24h": 86400}
 _write_lock = threading.Lock()
@@ -19,6 +19,10 @@ def log_path(request: Request) -> Path:
     return Path(
         getattr(request.app.state, "request_log_path", LOG_DIR / "solar_requests.log")
     )
+
+
+def previous_log(path: Path) -> Path:
+    return path.with_name(path.name + ".1")
 
 
 async def record_prediction_request(request: Request, call_next):
@@ -41,8 +45,11 @@ async def record_prediction_request(request: Request, call_next):
         try:
             path = log_path(request)
             path.parent.mkdir(parents=True, exist_ok=True)
-            with _write_lock, path.open("a", encoding="utf-8") as stream:
-                stream.write(json.dumps(record) + "\n")
+            with _write_lock:
+                if path.is_file() and path.stat().st_size >= LOG_MAX_BYTES:
+                    path.replace(previous_log(path))
+                with path.open("a", encoding="utf-8") as stream:
+                    stream.write(json.dumps(record) + "\n")
         except OSError:
             logging.getLogger(__name__).exception(
                 "예측 요청 지표를 저장하지 못했습니다"
@@ -53,8 +60,10 @@ def summarize(path: Path, window: str, now: float | None = None) -> dict:
     now = time.time() if now is None else now
     start = now - WINDOWS[window]
     records = []
-    if path.is_file():
-        with path.open(encoding="utf-8") as stream:
+    for source in (previous_log(path), path):
+        if not source.is_file():
+            continue
+        with source.open(encoding="utf-8") as stream:
             for line in stream:
                 try:
                     record = json.loads(line)

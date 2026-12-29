@@ -249,6 +249,84 @@ class ForecastOperationsTests(unittest.TestCase):
                     second["check"]["retraining"]["status"], "gate_rejected"
                 )
 
+    def test_rejected_candidate_starts_cooldown_until_new_observations(self):
+        from serving_app import forecasts
+
+        path, rows = self.seed_window()
+
+        def advance(days):
+            """다음 날짜들의 예측과 실제값을 이어 붙인다."""
+            last = datetime.fromisoformat(rows[-1]["timestamp"])
+            with forecasts.database(path) as db:
+                for i in range(1, days + 1):
+                    stamp = (last + timedelta(days=i)).isoformat()
+                    rows.append({**rows[-1], "timestamp": stamp})
+                    db.execute(
+                        "INSERT INTO forecasts SELECT ?, model_version, ?, "
+                        "input_end_timestamp, issued_at, predicted, "
+                        "monitoring_eligible, exclusion_reason, forecast_context, "
+                        "NULL FROM forecasts LIMIT 1",
+                        (stamp, stamp),
+                    )
+
+        with (
+            patch.object(forecasts, "now_kst", return_value=datetime(2024, 6, 1)),
+            patch.dict(os.environ, {"MODEL_SOURCE": "mlflow"}),
+            patch(
+                "serving_app.train_and_register.fine_tune",
+                return_value={"gate_passed": False, "promoted": False},
+            ) as train,
+        ):
+
+            def status():
+                result = forecasts.reconcile(path, rows)
+                return result["check"]["retraining"]["status"]
+
+            self.assertEqual(status(), "gate_rejected")
+            advance(1)
+            self.assertEqual(status(), "cooldown")
+            advance(5)
+            self.assertEqual(status(), "cooldown")
+            self.assertEqual(train.call_count, 1)
+            # 쉬는 날의 기록이 대기 기간을 다시 늘리지 않는다.
+            advance(1)
+            self.assertEqual(status(), "gate_rejected")
+            self.assertEqual(train.call_count, 2)
+
+    def test_background_training_returns_at_once_and_blocks_other_jobs(self):
+        import threading
+
+        from serving_app import forecasts
+        from serving_app.routers.predict import _replay_lock
+
+        path, rows = self.seed_window()
+        release = threading.Event()
+
+        def train(*args, **kwargs):
+            release.wait(10)
+            return {"gate_passed": False, "promoted": False}
+
+        with (
+            patch.object(forecasts, "now_kst", return_value=datetime(2024, 1, 29)),
+            patch.dict(os.environ, {"MODEL_SOURCE": "mlflow"}),
+            patch("serving_app.train_and_register.fine_tune", side_effect=train),
+        ):
+            try:
+                result = forecasts.reconcile(path, rows, background=True)
+                self.assertEqual(result["status"], "training")
+                last = forecasts.summary(path, self.model)["last_evaluation"]
+                self.assertEqual(last["status"], "running")
+                self.assertEqual(forecasts.reconcile(path, rows)["status"], "busy")
+            finally:
+                release.set()
+                for thread in threading.enumerate():
+                    if thread.name == "solar-retraining":
+                        thread.join(10)
+            last = forecasts.summary(path, self.model)["last_evaluation"]
+            self.assertEqual(last["check"]["retraining"]["status"], "gate_rejected")
+            self.assertTrue(_replay_lock.acquire(blocking=False))
+            _replay_lock.release()
+
     def test_changed_or_missing_monitoring_actuals_do_not_start_training(self):
         from serving_app import forecasts
 

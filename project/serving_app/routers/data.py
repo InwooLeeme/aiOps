@@ -12,7 +12,7 @@ from data.daily_features import (
     parse_timestamp,
     validate_sequence,
 )
-from data.storage import SAMPLE_CSV, UPLOAD_DIR, latest_upload
+from data.storage import SAMPLE_CSV, UPLOAD_DIR, latest_upload, prune_uploads
 from fastapi import APIRouter, File, HTTPException, Request, UploadFile
 from starlette.concurrency import run_in_threadpool
 
@@ -28,7 +28,7 @@ async def upload(request: Request, file: UploadFile = File(...)):
     if len(raw) > MAX_UPLOAD_BYTES:
         raise HTTPException(413, "CSV는 20MB 이하여야 합니다")
     try:
-        rows = decode_csv(raw)
+        rows = await run_in_threadpool(decode_csv, raw)
         if len(rows) < SEQ_LEN + 1:
             raise ValueError(f"최소 {SEQ_LEN + 1}행이 필요합니다")
         if parse_timestamp(rows[-1]["timestamp"]) > forecasts.now_kst():
@@ -41,8 +41,9 @@ async def upload(request: Request, file: UploadFile = File(...)):
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / f"solar_{uuid.uuid4().hex}.csv"
     path.write_bytes(raw)
+    prune_uploads(directory)
     feedback = await run_in_threadpool(
-        forecasts.reconcile, forecasts.db_path(request), rows
+        forecasts.reconcile, forecasts.db_path(request), rows, background=True
     )
     return {"filename": path.name, **dataset_summary(rows), "feedback": feedback}
 

@@ -2,7 +2,9 @@
 
 import json
 import logging
+import os
 import sqlite3
+import threading
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -150,10 +152,69 @@ def summary(path, model):
     }
 
 
-def reconcile(path, rows):
-    """관측은 기존 예측에만 연결하며, 같은 모델·시각의 중복 평가를 방지한다."""
-    from serving_app import model_loader
+def cooldown_reason(db, version, cutoff):
+    """같은 모델의 후보가 최근 게이트에서 탈락했다면 쉬어야 하는 이유."""
+    since = parse_timestamp(cutoff) - timedelta(days=config.RETRAIN_COOLDOWN_DAYS)
+    for row in db.execute(
+        "SELECT cutoff, result FROM monitoring_runs WHERE model_version=? "
+        "AND cutoff>? AND cutoff<? ORDER BY cutoff DESC",
+        (version, since.isoformat(), cutoff),
+    ):
+        check = json.loads(row["result"]).get("check", {})
+        if (check.get("retraining") or {}).get("status") == "gate_rejected":
+            retry = parse_timestamp(row["cutoff"]) + timedelta(
+                days=config.RETRAIN_COOLDOWN_DAYS
+            )
+            return (
+                f"{row['cutoff'][:10]} 재학습 후보가 검증을 통과하지 못했습니다. "
+                f"{retry.date()} 관측부터 다시 학습합니다"
+            )
+    return None
+
+
+def _evaluate(path, records, rows, model, cutoff, rule, skip_reason):
+    """예약한 평가를 실행하고 결과를 저장한다. 호출자가 공용 잠금을 보유한다."""
     from serving_app.monitoring.retrain_trigger import check_and_trigger
+
+    version = str(model.registry_version or model.version)
+    try:
+        check = check_and_trigger(
+            records, **rule, rows=rows, incumbent=model, skip_reason=skip_reason
+        )
+    except Exception:
+        logging.getLogger(__name__).exception("운영 관측 평가 실패")
+        check = {
+            **assess_drift(records, **rule),
+            "retraining": {
+                "status": "failed",
+                "promoted": False,
+                "reason": "평가 실패: 서버 로그 확인 후 다시 업로드하세요",
+            },
+        }
+    result = {
+        "model_version": version,
+        "cutoff_timestamp": cutoff,
+        "completed_at": now_kst().replace(tzinfo=KST).timestamp(),
+        "check": check,
+    }
+    with database(path) as db:
+        db.execute(
+            "UPDATE monitoring_runs SET result=? WHERE model_version=? AND cutoff=?",
+            (
+                json.dumps(result, ensure_ascii=False, allow_nan=False),
+                version,
+                cutoff,
+            ),
+        )
+    return result
+
+
+def reconcile(path, rows, *, background=False):
+    """관측을 기존 예측에 연결하고 평가한다. 같은 모델·시각은 한 번만 평가한다.
+
+    background=True이면 재학습이 필요할 때 별도 스레드에 맡기고 바로 반환한다.
+    """
+    from serving_app import model_loader
     from serving_app.routers.predict import _replay_lock
 
     now = now_kst()
@@ -176,6 +237,7 @@ def reconcile(path, rows):
             "status": "busy",
             "message": "관측값은 저장했습니다. 작업 종료 후 다시 업로드하세요.",
         }
+    handed_over = False
     try:
         model = model_loader._model_cache
         if model is None:
@@ -214,6 +276,7 @@ def reconcile(path, rows):
                 )
                 if not (retryable or expired):
                     return {"matched": matched, "status": "already_evaluated"}
+            skip_reason = cooldown_reason(db, version, cutoff)
             db.execute(
                 "INSERT OR REPLACE INTO monitoring_runs VALUES (?, ?, ?)",
                 (
@@ -229,39 +292,32 @@ def reconcile(path, rows):
                     ),
                 ),
             )
-        try:
-            check = check_and_trigger(
-                records,
-                **rule,
-                rows=rows,
-                incumbent=model,
-            )
-        except Exception:
-            logging.getLogger(__name__).exception("운영 관측 평가 실패")
-            check = {
-                **check,
-                "retraining": {
-                    "status": "failed",
-                    "promoted": False,
-                    "reason": "평가 실패: 서버 로그 확인 후 다시 업로드하세요",
-                },
+        job = (path, records, rows, model, cutoff, rule, skip_reason)
+        will_train = (
+            check["status"] == "performance_degraded"
+            and skip_reason is None
+            and os.getenv("MODEL_SOURCE", "local").lower() == "mlflow"
+        )
+        if background and will_train:
+
+            def train():
+                try:
+                    _evaluate(*job)
+                except Exception:
+                    logging.getLogger(__name__).exception("재학습 결과 저장 실패")
+                finally:
+                    _replay_lock.release()
+
+            threading.Thread(target=train, name="solar-retraining").start()
+            handed_over = True  # 이제 학습 스레드가 잠금을 해제한다.
+            return {
+                "matched": matched,
+                "status": "training",
+                "model_version": version,
+                "cutoff_timestamp": cutoff,
+                "monitoring": check,
             }
-        result = {
-            "model_version": version,
-            "cutoff_timestamp": cutoff,
-            "completed_at": now_kst().replace(tzinfo=KST).timestamp(),
-            "check": check,
-        }
-        with database(path) as db:
-            db.execute(
-                "UPDATE monitoring_runs SET result=? "
-                "WHERE model_version=? AND cutoff=?",
-                (
-                    json.dumps(result, ensure_ascii=False, allow_nan=False),
-                    version,
-                    cutoff,
-                ),
-            )
-        return {"matched": matched, "status": "evaluated", **result}
+        return {"matched": matched, "status": "evaluated", **_evaluate(*job)}
     finally:
-        _replay_lock.release()
+        if not handed_over:
+            _replay_lock.release()

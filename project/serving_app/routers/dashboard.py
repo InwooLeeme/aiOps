@@ -14,7 +14,7 @@ from fastapi import APIRouter, Request
 from mlflow.tracking import MlflowClient
 from sqlalchemy.engine import make_url
 
-from serving_app import config, model_loader, scheduler
+from serving_app import config, model_loader, registry, scheduler
 from serving_app.monitoring.drift_detector import (
     WINDOW_SIZE,
     assess_drift,
@@ -69,7 +69,7 @@ def system_info():
     }
 
 
-def version_info(client: MlflowClient, version) -> dict:
+def version_info(client: MlflowClient, version, production=None) -> dict:
     score, mode = None, None
     params, metrics, tags, metadata = {}, {}, {}, {}
     if version.run_id:
@@ -87,7 +87,7 @@ def version_info(client: MlflowClient, version) -> dict:
     return {
         "version": str(version.version),
         "created_at": version.creation_timestamp / 1000,
-        "stage": version.current_stage,
+        "stage": registry.stage_label(version, production),
         "mode": mode,
         "rmse": score if score is not None and math.isfinite(score) else None,
         "wape_pct": finite_metric(metrics.get("validation_model_wape_pct")),
@@ -158,12 +158,14 @@ def models_overview():
             max_results=1000,
             order_by=["version_number DESC"],
         )
-        production = next(
-            (v for v in versions if v.current_stage == "Production"), None
+        production = (
+            registry.production_version(client, config.MODEL_NAME) if versions else None
         )
-        result["versions"] = [version_info(client, v) for v in versions[:30]]
+        result["versions"] = [
+            version_info(client, v, production) for v in versions[:30]
+        ]
         if production:
-            result["production"] = version_info(client, production)
+            result["production"] = version_info(client, production, production)
             result["reload_required"] = bool(
                 source == "mlflow"
                 and registry_version
@@ -171,7 +173,7 @@ def models_overview():
             )
         served = next((v for v in versions if str(v.version) == registry_version), None)
         if served:
-            result["served_model"] = version_info(client, served)
+            result["served_model"] = version_info(client, served, production)
         if not versions:
             result["message"] = (
                 "등록된 태양광 모델이 없습니다. 모델 학습을 먼저 실행하세요."

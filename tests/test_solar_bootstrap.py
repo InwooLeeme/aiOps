@@ -14,7 +14,7 @@ from daily_helpers import daily_rows as hourly_rows
 from data import storage
 from data.daily_features import SolarScaler, load_rows
 from fastapi.testclient import TestClient
-from serving_app import model_loader
+from serving_app import model_loader, registry
 from serving_app import train_and_register as training
 from serving_app.config import MODEL_NAME
 from serving_app.main import app
@@ -171,6 +171,4 @@ class BootstrapTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(ValueError, "bad bundle"):
                 prepare_service()
-        self.assertEqual(
-            self.client.get_model_version(MODEL_NAME, "1").current_stage, "None"
-        )
+        self.assertIsNone(registry.production_version(self.client, MODEL_NAME))
