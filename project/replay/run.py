@@ -111,7 +111,9 @@ def free_port() -> int:
 class Service:
     """복사본에서 도는 실제 서버 프로세스."""
 
-    def __init__(self, workdir: Path):
+    def __init__(self, workdir: Path, fixed_model=False):
+        # 서비스는 로컬 모델일 때 감지와 진단만 하고 재학습하지 않는다.
+        self.model_source = "local" if fixed_model else "mlflow"
         self.root = workdir / "project"
         self.control = workdir / "control.json"
         self.events_path = workdir / "events.jsonl"
@@ -151,7 +153,7 @@ class Service:
         env = {k: v for k, v in os.environ.items() if k not in dropped}
         env |= {
             "PYTHONPATH": str(self.root),
-            "MODEL_SOURCE": "mlflow",
+            "MODEL_SOURCE": self.model_source,
             "LOADING_MODE": "eager",
             "AUTO_PREPARE": "1",
             "AUTO_FORECAST": "0",  # 가상 시각에 맞춰 재생기가 직접 확인시킨다.
@@ -317,11 +319,11 @@ def play_day(service, world: World, today: date, state: dict) -> dict:
     return result
 
 
-def replay(name: str, workdir: Path, start: date, count: int) -> dict:
+def replay(name, workdir: Path, start: date, count: int, fixed_model=False) -> dict:
     past = load_rows(HISTORY)
     observed = fill_wind(load_rows(OBSERVED), past)
     world = World(past, observed, SCENARIOS[name])
-    service = Service(workdir)
+    service = Service(workdir, fixed_model)
     service.prepare(to_csv(world.until(start - timedelta(days=1))))
     service.set(datetime(start.year, start.month, start.day))
     days, state, began = [], {}, time.monotonic()
@@ -337,6 +339,7 @@ def replay(name: str, workdir: Path, start: date, count: int) -> dict:
         service.stop()
     return {
         "scenario": name,
+        "fixed_model": fixed_model,
         "incidents": [
             {
                 "name": i.name,
@@ -356,12 +359,27 @@ def replay(name: str, workdir: Path, start: date, count: int) -> dict:
     }
 
 
+def differences(before, after, prefix="") -> list[str]:
+    """값이 달라진 항목만 "이름: 이전 → 지금"으로 나열한다."""
+    if isinstance(before, dict) and isinstance(after, dict):
+        return [
+            line
+            for key in sorted({*before, *after})
+            for line in differences(before.get(key), after.get(key), f"{prefix}{key}.")
+        ]
+    return [] if before == after else [f"{prefix[:-1]}: {before} → {after}"]
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scenario", choices=(*SCENARIOS, "both"), default="both")
     parser.add_argument("--start", type=date.fromisoformat, default=date(2025, 1, 1))
     parser.add_argument("--days", type=int, default=365)
     parser.add_argument("--output", type=Path, help="결과 폴더(없는 폴더여야 함)")
+    parser.add_argument(
+        "--fixed-model", action="store_true", help="재학습 없이 처음 모델로 계속 운영"
+    )
+    parser.add_argument("--compare", type=Path, help="비교할 이전 결과 폴더")
     args = parser.parse_args(argv)
     if not (
         date(2025, 1, 1) <= args.start
@@ -375,7 +393,7 @@ def main(argv=None):
     names = list(SCENARIOS) if args.scenario == "both" else [args.scenario]
 
     def one(name):
-        result = replay(name, output / name, args.start, args.days)
+        result = replay(name, output / name, args.start, args.days, args.fixed_model)
         path = output / f"{name}.json"
         text = json.dumps(result, ensure_ascii=False, indent=1)
         path.write_text(text + "\n", encoding="utf-8")
@@ -384,6 +402,11 @@ def main(argv=None):
     with ThreadPoolExecutor(len(names)) as pool:
         results = dict(zip(names, pool.map(one, names), strict=True))
     print(json.dumps(results, ensure_ascii=False, indent=1))
+    for name in names if args.compare else ():
+        before = json.loads((args.compare / f"{name}.json").read_text("utf-8"))
+        print(f"[{name}] 이전 → 지금")
+        for line in differences(before["summary"], results[name]):
+            print(f"  {line}")
     print(f"결과: {output}")
 
 

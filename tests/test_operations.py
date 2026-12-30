@@ -247,6 +247,18 @@ class OperationsTests(unittest.TestCase):
             scheduler.check_overdue(self.db)
         self.assertIn("2건", self.notify.call_args.args[1])
 
+    def test_missing_actuals_are_not_reported_every_day(self):
+        self.seed(datetime(2030, 1, 1), 1)
+        reported = []
+        for day in range(2, 31):
+            self.notify.reset_mock()
+            with self.at(2030, 1, day, 1):
+                scheduler.check_overdue(self.db)
+            if self.notify.called:
+                reported.append(day)
+        # 3일이 지난 첫날과 7일 뒤에 한 번 더.
+        self.assertEqual(reported, [5, 12])
+
     def test_missed_forecast_is_reported_after_the_hour(self):
         times = [datetime(2030, 1, 20, 0, 57), datetime(2030, 1, 20, 1, 2)]
         clock = SimpleNamespace(now=times[0])

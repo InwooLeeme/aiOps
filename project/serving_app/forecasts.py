@@ -133,16 +133,30 @@ def reset_monitoring(path, version):
         )
 
 
-def overdue_actuals(path, *, days):
-    """대상일이 끝난 지 days일이 넘었는데 실제값이 없는 예측 수와 가장 오래된 날짜."""
+def overdue_actuals(path, *, days, remind_after):
+    """실제값이 늦는 예측 수와 가장 오래된 날짜. 알릴 날이 아니면 0건.
+
+    끝내 오지 않는 관측 때문에 매일 알리지 않도록, 늦은 예측이 새로 생긴 날과
+    그 remind_after일 뒤에만 센다.
+    """
     limit = (now_kst() - timedelta(days=days + 1)).isoformat()
+    today = now_kst().replace(hour=0, minute=0, second=0, microsecond=0)
+    newly_late = [
+        (today - timedelta(days=days + 1 + extra)).isoformat()
+        for extra in (0, remind_after)
+    ]
     with database(path) as db:
         row = db.execute(
             "SELECT COUNT(*), MIN(target_timestamp) FROM forecasts "
             "WHERE monitoring_eligible=1 AND actual IS NULL AND target_timestamp<?",
             (limit,),
         ).fetchone()
-    return row[0], row[1]
+        due = db.execute(
+            "SELECT 1 FROM forecasts WHERE monitoring_eligible=1 "
+            "AND actual IS NULL AND target_timestamp IN (?, ?) LIMIT 1",
+            newly_late,
+        ).fetchone()
+    return (row[0], row[1]) if due else (0, None)
 
 
 def monitoring_records(db, version):

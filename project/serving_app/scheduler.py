@@ -22,6 +22,7 @@ POLL_SECONDS = 300
 # 관측이 늦게 올라올 수 있으므로 0시 45분까지는 기본 모델을 쓸 수 있는지 기다린다.
 FALLBACK_MINUTE = 45
 ACTUALS_OVERDUE_DAYS = 3
+OVERDUE_REMINDER_DAYS = 7
 WAITING = {
     "waiting_for_data": "전날까지 완전한 14일 관측이 필요합니다",
     "waiting_for_weather": "오늘 기상예보를 받지 못했습니다",
@@ -105,7 +106,9 @@ def issue_forecast(path: Path) -> dict:
 
 
 def check_overdue(path: Path) -> None:
-    count, oldest = forecasts.overdue_actuals(path, days=ACTUALS_OVERDUE_DAYS)
+    count, oldest = forecasts.overdue_actuals(
+        path, days=ACTUALS_OVERDUE_DAYS, remind_after=OVERDUE_REMINDER_DAYS
+    )
     if count:
         alerts.notify(
             f"overdue:{forecasts.now_kst().date()}",
