@@ -121,31 +121,35 @@ def seconds_until_next_check(now) -> float:
     return (midnight + timedelta(days=1) - now).total_seconds() + 1
 
 
+def poll(path: Path, waiting_for=None):
+    """한 번 확인한다. 기다리는 중이면 (날짜, 이유)를 돌려준다."""
+    now = forecasts.now_kst()
+    try:
+        status = issue_forecast(path)["status"]
+        if status == "outside_window":
+            if waiting_for and waiting_for[0] == now.date():
+                alerts.notify(
+                    f"missed:{now.date()}",
+                    f"{now.date()} 예측을 발행하지 못했습니다: "
+                    f"{WAITING[waiting_for[1]]}",
+                )
+            check_overdue(path)
+        elif status not in WAITING:
+            waiting_for = None
+        elif waiting_for != (now.date(), status):
+            waiting_for = (now.date(), status)
+            logger.warning("[자동 예측] %s 예측 대기: %s", now.date(), WAITING[status])
+    except Exception:
+        logger.exception("[자동 예측] 실패: 다음 확인 때 다시 시도합니다")
+        alerts.notify(
+            f"error:{now.date()}",
+            "자동 예측 중 오류가 발생했습니다. 서버 로그를 확인하세요",
+        )
+    return waiting_for
+
+
 async def run(path: Path):
     waiting_for = None
     while True:
-        now = forecasts.now_kst()
-        try:
-            status = (await asyncio.to_thread(issue_forecast, path))["status"]
-            if status == "outside_window":
-                if waiting_for and waiting_for[0] == now.date():
-                    alerts.notify(
-                        f"missed:{now.date()}",
-                        f"{now.date()} 예측을 발행하지 못했습니다: "
-                        f"{WAITING[waiting_for[1]]}",
-                    )
-                await asyncio.to_thread(check_overdue, path)
-            elif status not in WAITING:
-                waiting_for = None
-            if status in WAITING and waiting_for != (now.date(), status):
-                waiting_for = (now.date(), status)
-                logger.warning(
-                    "[자동 예측] %s 예측 대기: %s", now.date(), WAITING[status]
-                )
-        except Exception:
-            logger.exception("[자동 예측] 실패: 다음 확인 때 다시 시도합니다")
-            alerts.notify(
-                f"error:{now.date()}",
-                "자동 예측 중 오류가 발생했습니다. 서버 로그를 확인하세요",
-            )
+        waiting_for = await asyncio.to_thread(poll, path, waiting_for)
         await asyncio.sleep(seconds_until_next_check(forecasts.now_kst()))
