@@ -105,9 +105,9 @@ class ModelTrainingTests(unittest.TestCase):
         self.assertFalse(passes_gate(float("nan"), {"persistence": 1.0}))
         self.assertFalse(passes_gate(0.1, {"persistence": float("nan")}))
         self.assertFalse(passes_gate(0.9, {"persistence": 1.0}, incumbent=0.8))
-        # 기존 모델보다 5% 이상 좋아야 교체한다.
-        self.assertFalse(passes_gate(96, {"persistence": 200}, incumbent=100))
-        self.assertTrue(passes_gate(94, {"persistence": 200}, incumbent=100))
+        # 기존 모델보다 10% 이상 좋아야 교체한다.
+        self.assertFalse(passes_gate(91, {"persistence": 200}, incumbent=100))
+        self.assertTrue(passes_gate(89, {"persistence": 200}, incumbent=100))
 
     def test_metrics_report_daytime_proxy_without_hiding_night_errors(self):
         result = evaluate_predictions(

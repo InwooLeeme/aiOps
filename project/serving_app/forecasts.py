@@ -2,6 +2,7 @@
 
 import json
 import logging
+import math
 import os
 import sqlite3
 import threading
@@ -13,6 +14,8 @@ from data.daily_features import KST, parse_timestamp
 
 from serving_app import alerts, config
 from serving_app.monitoring.drift_detector import assess_drift, drift_rule
+
+logger = logging.getLogger("solar_aiops")
 
 
 def now_kst():
@@ -74,12 +77,33 @@ def database(path):
             connection.execute("""CREATE TABLE IF NOT EXISTS monitoring_runs (
                 model_version TEXT NOT NULL, cutoff TEXT NOT NULL, result TEXT NOT NULL,
                 PRIMARY KEY(model_version, cutoff))""")
+            # 교체하지 않았다면 이전 모델이 냈을 예측. 자동 되돌리기에 쓴다.
+            connection.execute("""CREATE TABLE IF NOT EXISTS previous_predictions (
+                prediction_id TEXT PRIMARY KEY, model_version TEXT NOT NULL,
+                predicted REAL NOT NULL)""")
             yield connection
     finally:
         connection.close()
 
 
-def save_prediction(path, context, predicted, model, *, kind="main"):
+def previous_prediction(model, predict):
+    """(이전 모델 버전, 같은 입력의 예측). 비교에 실패해도 운영 예측은 계속한다."""
+    from serving_app import model_loader
+
+    previous = model_loader.previous_model(model)
+    if previous is None:
+        return None
+    try:
+        value = float(predict(previous))
+    except Exception:
+        logger.exception("[비교] 이전 모델 예측 실패")
+        return None
+    if not math.isfinite(value):
+        return None
+    return str(previous.registry_version), round(value, 5)
+
+
+def save_prediction(path, context, predicted, model, *, kind="main", previous=None):
     identity = str(model.registry_version or model.version)
     boundaries = [
         parse_timestamp(value)
@@ -121,6 +145,12 @@ def save_prediction(path, context, predicted, model, *, kind="main"):
                 (identity, context["target_timestamp"]),
             ).fetchone()
         )
+        # 이미 발행한 예측이면 그때 저장한 비교값을 유지한다.
+        if previous and record["prediction_id"] == identifier:
+            db.execute(
+                "INSERT INTO previous_predictions VALUES (?, ?, ?)",
+                (identifier, *previous),
+            )
     return record
 
 
@@ -133,16 +163,30 @@ def reset_monitoring(path, version):
         )
 
 
-def overdue_actuals(path, *, days):
-    """대상일이 끝난 지 days일이 넘었는데 실제값이 없는 예측 수와 가장 오래된 날짜."""
+def overdue_actuals(path, *, days, remind_after):
+    """실제값이 늦는 예측 수와 가장 오래된 날짜. 알릴 날이 아니면 0건.
+
+    끝내 오지 않는 관측 때문에 매일 알리지 않도록, 늦은 예측이 새로 생긴 날과
+    그 remind_after일 뒤에만 센다.
+    """
     limit = (now_kst() - timedelta(days=days + 1)).isoformat()
+    today = now_kst().replace(hour=0, minute=0, second=0, microsecond=0)
+    newly_late = [
+        (today - timedelta(days=days + 1 + extra)).isoformat()
+        for extra in (0, remind_after)
+    ]
     with database(path) as db:
         row = db.execute(
             "SELECT COUNT(*), MIN(target_timestamp) FROM forecasts "
             "WHERE monitoring_eligible=1 AND actual IS NULL AND target_timestamp<?",
             (limit,),
         ).fetchone()
-    return row[0], row[1]
+        due = db.execute(
+            "SELECT 1 FROM forecasts WHERE monitoring_eligible=1 "
+            "AND actual IS NULL AND target_timestamp IN (?, ?) LIMIT 1",
+            newly_late,
+        ).fetchone()
+    return (row[0], row[1]) if due else (0, None)
 
 
 def monitoring_records(db, version):
@@ -159,6 +203,83 @@ def monitoring_records(db, version):
     ][::-1]
 
 
+def comparison(db, model) -> dict | None:
+    """교체한 모델과 이전 모델의 최근 오차. 이전 모델이 없으면 None."""
+    previous = model.metadata.get("parent_version") if model else None
+    if not previous or not model.registry_version:
+        return None
+    version = str(model.registry_version)
+    rows = db.execute(
+        "SELECT f.target_timestamp AS timestamp, f.actual, f.predicted, "
+        "p.predicted AS previous FROM forecasts f "
+        "JOIN previous_predictions p USING (prediction_id) "
+        "WHERE f.model_version=? AND p.model_version=? AND f.monitoring_eligible=1 "
+        "AND f.actual IS NOT NULL AND f.issued_at > COALESCE("
+        "(SELECT since FROM monitoring_resets WHERE model_version=?), '') "
+        "ORDER BY f.target_timestamp DESC LIMIT ?",
+        (version, str(previous), version, config.ROLLBACK_WINDOW),
+    ).fetchall()
+
+    def rmse(name):
+        errors = [(r[name] - r["actual"]) ** 2 for r in rows]
+        return math.sqrt(sum(errors) / len(errors)) if errors else None
+
+    current, before = rmse("predicted"), rmse("previous")
+    ready = len(rows) >= config.ROLLBACK_WINDOW
+    return {
+        "previous_version": str(previous),
+        "count": len(rows),
+        "required": config.ROLLBACK_WINDOW,
+        "rmse": current,
+        "previous_rmse": before,
+        "cutoff_timestamp": rows[0]["timestamp"] if rows else None,
+        "worse": ready and current > before * (1 + config.ROLLBACK_MARGIN),
+    }
+
+
+def rollback_if_worse(path, model) -> dict | None:
+    """교체한 모델이 이전 모델보다 나쁘면 되돌린다. 호출자가 공용 잠금을 보유한다."""
+    from data.daily_features import load_rows, sample_windows
+    from data.storage import SAMPLE_CSV
+
+    from serving_app import model_loader
+
+    if os.getenv("MODEL_SOURCE", "local").lower() != "mlflow":
+        return None
+    with database(path) as db:
+        compared = comparison(db, model)
+    if not compared or not compared["worse"]:
+        return None
+    version, previous = str(model.registry_version), compared["previous_version"]
+    scores = (
+        f"최근 {compared['count']}건 RMSE {compared['rmse']:.1f} MWh, "
+        f"이전 모델이라면 {compared['previous_rmse']:.1f} MWh"
+    )
+    try:
+        window, _ = next(sample_windows(load_rows(SAMPLE_CSV)))
+        # 되돌린 뒤 중단돼도 예전 오차로 다시 평가하지 않도록 먼저 초기화한다.
+        reset_monitoring(path, previous)
+        model_loader.rollback(previous, window)
+    except Exception:
+        logger.exception("[되돌리기] 실패: v%s를 계속 사용합니다", version)
+        alerts.notify(
+            f"auto-rollback-failed:{version}",
+            f"모델 v{version}이 이전 모델보다 나쁘지만({scores}) 되돌리지 못했습니다. "
+            "서버 로그를 확인하세요",
+        )
+        return None  # 감지와 재학습은 계속하고 다음 관측에서 다시 시도한다.
+    alerts.notify(
+        f"auto-rollback:{version}:{compared['cutoff_timestamp']}",
+        f"모델 v{version}을 v{previous}로 자동으로 되돌렸습니다({scores})",
+    )
+    return {
+        "status": "rolled_back",
+        "model_version": version,
+        "served_model_version": previous,
+        "comparison": compared,
+    }
+
+
 def summary(path, model):
     version = str(model.registry_version or model.version) if model else None
     with database(path) as db:
@@ -173,6 +294,7 @@ def summary(path, model):
         last = db.execute(
             "SELECT result FROM monitoring_runs ORDER BY rowid DESC LIMIT 1"
         ).fetchone()
+        compared = comparison(db, model)
         pending = db.execute(
             "SELECT COUNT(*) FROM forecasts WHERE model_version=? "
             "AND monitoring_eligible=1 AND actual IS NULL",
@@ -190,6 +312,7 @@ def summary(path, model):
         "monitoring": assess_drift(monitored, **rule),
         "model_version": version,
         "pending_count": pending,
+        "comparison": compared,
         "last_evaluation": json.loads(last[0]) if last else None,
     }
 
@@ -332,6 +455,8 @@ def reconcile(path, rows, *, background=False):
         model = model_loader._model_cache
         if model is None:
             return {"matched": matched, "status": "model_unavailable"}
+        if undone := rollback_if_worse(path, model):
+            return {"matched": matched, **undone}
         version = str(model.registry_version or model.version)
         with database(path) as db:
             db.execute("BEGIN IMMEDIATE")

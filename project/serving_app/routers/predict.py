@@ -58,19 +58,21 @@ def predict(req: PredictRequest, request: Request):
     context = forecasts.forecast_context(sequence[-1]["timestamp"])
     if context["forecast_context"] == "future_input":
         raise HTTPException(422, "아직 관측할 수 없는 미래 시각의 입력입니다")
+    given = [req.target_forecast.model_dump()] if req.target_forecast else []
     try:
-        value = (
-            model.predict_one(sequence, req.target_forecast.model_dump())
-            if req.target_forecast
-            else model.predict_one(sequence)
-        )
+        value = model.predict_one(sequence, *given)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     if not math.isfinite(value):
         raise HTTPException(503, "모델이 유효한 발전량을 반환하지 않았습니다")
     context = forecasts.forecast_context(sequence[-1]["timestamp"])
+    previous = None
+    if context["forecast_context"] == "current":
+        previous = forecasts.previous_prediction(
+            model, lambda source: source.predict_one(sequence, *given)
+        )
     record = forecasts.save_prediction(
-        forecasts.db_path(request), context, round(value, 5), model
+        forecasts.db_path(request), context, round(value, 5), model, previous=previous
     )
     return PredictResponse(
         predicted_generation_mwh=record["predicted"],

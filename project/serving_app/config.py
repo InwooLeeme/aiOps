@@ -17,8 +17,12 @@ DEMO_MODEL_NAME = "JejuSolarDailyPredictor-Demo"
 BASE_EPOCHS = 20
 FINE_TUNE_EPOCHS = 10
 FINE_TUNE_LR = 1e-4
+# 아래 세 값은 2022~2024년 자료로 골랐다(scripts/compare_retraining_rules.py).
 # 승격하려면 기존 모델보다 RMSE가 이 비율 이상 낮아야 한다.
-MIN_IMPROVEMENT = 0.05
+MIN_IMPROVEMENT = 0.10
+# 교체한 모델이 최근 이만큼의 예측에서 이전 모델보다 이 비율 넘게 나쁘면 되돌린다.
+ROLLBACK_WINDOW = 14
+ROLLBACK_MARGIN = 0.05
 # 게이트에서 탈락한 뒤 새 관측이 이만큼 쌓일 때까지 다시 학습하지 않는다.
 RETRAIN_COOLDOWN_DAYS = 7
 VALIDATION_SIZE = 14

@@ -228,6 +228,8 @@ def write_csv(path: Path, points: dict[str, dict]) -> None:
         for day in sorted(points):
             writer.writerow({"date": day, **points[day]})
     os.replace(temporary, path)
+    # 연달아 저장하면 수정 시각이 같을 수 있어 시각만으로는 변경을 알 수 없다.
+    _cache.pop(path, None)
 
 
 def _save_new(path: Path, points: dict[str, dict]) -> None:

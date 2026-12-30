@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ from serving_app.fallback import FallbackModel
 LOCAL_BUNDLE_DIR = MODEL_DIR / "solar-daily"
 _model_cache = None
 _cache_lock = RLock()
+_previous_cache = {}
 
 
 def artifact_hash(path: Path) -> str:
@@ -235,6 +237,28 @@ def rollback(version, sequence) -> LoadedModel:
         registry.set_production(client, MODEL_NAME, version)
         _model_cache = replacement
     return replacement
+
+
+def previous_model(model) -> LoadedModel | None:
+    """자동 재학습으로 교체하기 직전의 모델. 없거나 불러오지 못하면 None.
+
+    비교에만 쓰므로 실패해도 예측을 멈추지 않는다.
+    """
+    parent = model.metadata.get("parent_version")
+    if not parent or not model.registry_version or model.metadata.get("simulation"):
+        return None
+    parent = str(parent)
+    if parent not in _previous_cache:
+        try:
+            loaded = _load_from_mlflow(version=parent)
+        except Exception:
+            logging.getLogger("solar_aiops").exception(
+                "이전 모델 v%s를 불러오지 못해 비교를 건너뜁니다", parent
+            )
+            return None
+        _previous_cache.clear()
+        _previous_cache[parent] = loaded
+    return _previous_cache[parent]
 
 
 def _load_model() -> LoadedModel:
