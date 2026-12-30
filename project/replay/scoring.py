@@ -16,6 +16,7 @@ ALERTS = {
     "fallback": "관측이 부족한 상태로 발행",
     "overdue": "올라오지 않았습니다",
     "degraded": "성능 저하 감지",
+    "rolled_back": "자동으로 되돌렸습니다",
     "error": "오류가 발생했습니다",
 }
 
@@ -102,6 +103,7 @@ def summarize(days: list[dict], events: list[dict], incidents=()) -> dict:
             for d in days
             if d.get("evaluation") and d["evaluation"]["promoted_version"]
         ],
+        "rollbacks": [d["date"] for d in days if d.get("upload") == "rolled_back"],
         "alerts": dict(alerts),
         "alert_days": len(
             {e["now"][:10] for e in events if e["message"].startswith("[알림]")}

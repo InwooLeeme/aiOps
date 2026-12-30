@@ -80,15 +80,28 @@ def issue_forecast(path: Path) -> dict:
             # requests의 통신 오류는 OSError에 포함된다. 다음 확인 때 다시 받는다.
             logger.info("[자동 예측] 기상예보 받기 실패: %s", exc)
             return {"status": "waiting_for_weather"}
-    if direct := backup or model.regional:
+
+    def predict(source) -> float:
+        direct = source.regional
+        if backup:
+            direct = FallbackModel.from_metadata(source.metadata)
+        if not direct:
+            return source.predict_one(window)
         level = direct.level(rows, today)
-        value = direct.predict(today, capacity, direct.forecast(today), level)
-    else:
-        value = model.predict_one(window)
+        return direct.predict(today, capacity, direct.forecast(today), level)
+
+    value = predict(model)
     # 학습·추론 중 1시가 지났다면 save_prediction이 운영 집계에서 제외한다.
     context = forecasts.forecast_context(days[-1])
     kind = "fallback" if backup else "main"
-    record = forecasts.save_prediction(path, context, round(value, 5), model, kind=kind)
+    record = forecasts.save_prediction(
+        path,
+        context,
+        round(value, 5),
+        model,
+        kind=kind,
+        previous=forecasts.previous_prediction(model, predict),
+    )
     logger.info(
         "[자동 예측] %s 예상 발전량 %.1f MWh, 모델 v%s%s",
         record["target_timestamp"][:10],

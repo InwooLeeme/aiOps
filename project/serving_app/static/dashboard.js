@@ -43,7 +43,7 @@ function renderGate(trained) {
   const registered=state.models?.versions?.find(v=>String(v.version)===String(trained.version));
   const period={validation_start:trained.validation_start ?? registered?.validation_start,validation_end:trained.validation_end ?? registered?.validation_end};
   const rows=[["후보 모델",scores?.model],["기존 운영 모델",scores?.incumbent],["전날 발전량 유지",scores?.persistence],["최근 7일 평균",scores?.weekly_mean]];
-  $("gate-comparison").innerHTML=`<div class="gate-heading"><div><h3>동일 기간 검증 비교</h3><p>${escapeHtml(validationPeriod(period))} · 낮을수록 좋음</p></div>${pill(trainingOutcome(trained),trained.promoted || trained.status === "demo_verified" ? "ok" : "warn")}</div><div class="table-wrap"><table><thead><tr><th>비교 대상</th><th>RMSE · 승격 기준</th><th>WAPE · 보조 지표</th></tr></thead><tbody>${rows.map(([name,score])=>`<tr><td>${escapeHtml(name)}</td><td>${energy(score?.rmse)}</td><td>${wapeText(score?.wape_pct)}</td></tr>`).join("")}</tbody></table></div><p class="inline-note">후보 RMSE가 두 기준 예측보다 낮고 기존 모델보다 5% 이상 낮아야 검증을 통과합니다.${trained.reason ? ` ${escapeHtml(trained.reason)}` : ""}</p>`;
+  $("gate-comparison").innerHTML=`<div class="gate-heading"><div><h3>동일 기간 검증 비교</h3><p>${escapeHtml(validationPeriod(period))} · 낮을수록 좋음</p></div>${pill(trainingOutcome(trained),trained.promoted || trained.status === "demo_verified" ? "ok" : "warn")}</div><div class="table-wrap"><table><thead><tr><th>비교 대상</th><th>RMSE · 승격 기준</th><th>WAPE · 보조 지표</th></tr></thead><tbody>${rows.map(([name,score])=>`<tr><td>${escapeHtml(name)}</td><td>${energy(score?.rmse)}</td><td>${wapeText(score?.wape_pct)}</td></tr>`).join("")}</tbody></table></div><p class="inline-note">후보 RMSE가 두 기준 예측보다 낮고 기존 모델보다 10% 이상 낮아야 검증을 통과합니다.${trained.reason ? ` ${escapeHtml(trained.reason)}` : ""}</p>`;
 }
 function renderMonitoringSummary(check) {
   const label=check.status === "threshold_unavailable" ? "기준 확인 필요" : !check.count ? "관측 대기" : !check.ready ? "관측 누적 중" : check.status === "performance_degraded" ? "성능 저하" : "정상 범위";
@@ -68,6 +68,12 @@ function renderModelSummary(current) {
   input.min="";
   $("simulation-boundary").textContent="모델 검증 종료일을 확인할 수 없습니다. 모델 정보를 먼저 확인하세요.";
 }
+function previousComparison(result) {
+  if(!result)return "교체 이력 없음";
+  const progress=`${result.count}/${result.required}건`;
+  if(!result.count)return `v${result.previous_version} · 관측 대기 ${progress}`;
+  return `${energy(result.rmse)} · v${result.previous_version}이라면 ${energy(result.previous_rmse)} (${progress})`;
+}
 async function loadForecasts() {
   const data=await api("/predictions/recent");
   const check=data.monitoring;
@@ -75,6 +81,7 @@ async function loadForecasts() {
   $("kpi-drift").textContent=check.rmse === null ? "관측 대기" : energy(check.rmse);
   $("operating-wape").textContent=`WAPE ${check.count ? wapeText(check.wape_pct) : "관측 대기"}`;
   $("drift-caption").textContent=`현재 모델 · ${check.count}/14건 · ${check.ready ? "평가 가능" : "관측 누적 중"}`;
+  $("current-comparison").textContent=previousComparison(data.comparison);
   const last=data.last_evaluation;
   if(last?.check && (!state.lastRun || last.completed_at >= state.lastRun.ts)){
     state.lastRun={kind:"observation",check:last.check,retraining:last.check.retraining,ts:last.completed_at};renderPipeline();renderGate(last.check.retraining);
@@ -445,6 +452,7 @@ async function upload() {
     const data=await api("/data/upload",{method:"POST",body:form});
     $("upload-status").innerHTML=pill(`업로드 완료 · ${data.filename} (${number(data.rows)}행) · 예측 ${number(data.feedback?.matched ?? 0)}건에 실제값 연결${data.feedback?.status === "busy" ? " · 평가 대기: 작업 종료 후 다시 업로드하세요" : ""}`,"ok",true);
     if(data.feedback?.status === "training"){$("upload-status").innerHTML+=` ${pill("성능 저하 감지 · 재학습 진행 중","warn")}`;watchTraining(data.feedback);}
+    if(data.feedback?.status === "rolled_back"){$("upload-status").innerHTML+=` ${pill(`이전 모델보다 나빠 v${data.feedback.served_model_version}로 되돌림`,"warn")}`;}
     if(data.feedback?.message){$("upload-status").innerHTML+=` ${pill(data.feedback.message,"warn")}`;}
     if(data.feedback?.check?.retraining){$("upload-status").innerHTML+=` ${pill(trainingOutcome(data.feedback.check.retraining),data.feedback.check.retraining.promoted ? "ok" : "warn")}`;}
     await loadDataset(true);await refreshDashboard();
