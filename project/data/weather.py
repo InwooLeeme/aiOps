@@ -202,8 +202,13 @@ def _day_ahead_points(hourly: dict, names: dict) -> dict[str, dict]:
     return result
 
 
-def fetch_day_ahead(start: str, end: str, points=SINGLE_POINT) -> dict[str, dict]:
-    """24시간 전에 발표된 예보를 일별로 집계한다. 24시간이 모두 있어야 한다."""
+def fetch_day_ahead(
+    start: str, end: str, points=SINGLE_POINT, model: str | None = None
+) -> dict[str, dict]:
+    """24시간 전에 발표된 예보를 일별로 집계한다. 24시간이 모두 있어야 한다.
+
+    model을 생략하면 Open-Meteo가 지점마다 고른 기상 모델을 쓴다.
+    """
     names = {
         "forecast_temperature": "temperature_2m",
         "forecast_humidity": "relative_humidity_2m",
@@ -212,7 +217,8 @@ def fetch_day_ahead(start: str, end: str, points=SINGLE_POINT) -> dict[str, dict
         "forecast_radiation": "shortwave_radiation",
     }
     variables = ",".join(f"{name}_previous_day1" for name in names.values())
-    responses = _request(DAY_AHEAD_URL, start, end, points, hourly=variables)
+    chosen = {"models": model} if model else {}
+    responses = _request(DAY_AHEAD_URL, start, end, points, hourly=variables, **chosen)
     return _average([_day_ahead_points(r["hourly"], names) for r in responses])
 
 

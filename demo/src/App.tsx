@@ -10,17 +10,17 @@ import { mwh, shortDate } from "./format.ts";
 import type { Run } from "./types.ts";
 
 const SCENARIOS = {
-  incidents: {
-    label: "장애 8가지",
-    run: incidents as Run,
-    start: 120,
-    note: "업로드 지연, 예보 서버 중단, 출력 제한 같은 장애를 일부러 넣었습니다. 회색 구간이 장애 기간이며, 출력 제한 기간의 발전량은 합성한 값입니다.",
-  },
   normal: {
     label: "평상시",
     run: normal as Run,
-    start: 66,
-    note: "2025년의 실제 발전량을 그대로 흘린 기록입니다.",
+    start: 120,
+    note: "2025년의 실제 발전량을 그대로 흘린 기록입니다. 흐려서 발전량이 적은 날은 틀린 양이 비슷해도 오차율이 크게 나옵니다.",
+  },
+  incidents: {
+    label: "일부러 낸 장애 8가지",
+    run: incidents as Run,
+    start: 120,
+    note: "시스템의 대응을 보려고 일부러 고장을 낸 기록입니다. 회색 구간이 고장 기간이며, 이때의 큰 오차는 평소 성능이 아닙니다. 출력 제한 기간의 발전량은 합성한 값입니다.",
   },
   rollback: {
     label: "모델 교체와 되돌리기",
@@ -39,8 +39,8 @@ const FIXES = [
 ];
 
 export function App() {
-  const [key, setKey] = useState<Key>("incidents");
-  const [index, setIndex] = useState<number>(SCENARIOS.incidents.start);
+  const [key, setKey] = useState<Key>("normal");
+  const [index, setIndex] = useState<number>(SCENARIOS.normal.start);
   const [playing, setPlaying] = useState(false);
   const { run, note } = SCENARIOS[key];
   const stops = useMemo(() => milestones(run), [run]);
@@ -100,18 +100,22 @@ export function App() {
             <dd>{summary.issued} / 365일</dd>
           </div>
           <div>
-            <dt>예측 오차 (RMSE)</dt>
-            <dd>{mwh(summary.rmse)}</dd>
+            <dt>예측 오차율</dt>
+            <dd>{summary.wape.toFixed(1)}%</dd>
           </div>
           <div>
             <dt>전날 값을 그대로 썼다면</dt>
-            <dd>{mwh(summary.persistenceRmse)}</dd>
+            <dd>{summary.persistenceWape.toFixed(1)}%</dd>
           </div>
           <div>
             <dt>알림을 받은 날</dt>
             <dd>{summary.alertDays}일</dd>
           </div>
         </dl>
+
+        <p className="note">
+          오차율은 틀린 양의 합을 실제 발전량의 합으로 나눈 값(WAPE)입니다. RMSE는 {mwh(summary.rmse)}입니다.
+        </p>
 
         <YearStrip run={run} index={index} onSelect={select} />
         <div className="legend">
@@ -145,7 +149,7 @@ export function App() {
             <h3>{shortDate(day.date)}</h3>
             {active.map((x) => (
               <p key={x.name} className="active">
-                장애: {x.description}
+                <b>일부러 낸 장애</b> {x.description}
               </p>
             ))}
             <ol>
@@ -173,7 +177,7 @@ export function App() {
         </div>
       </section>
 
-      <Forecast index={index} />
+      <Forecast key={index} index={index} recorded={day.predicted} />
 
       <section aria-labelledby="fixes-title">
         <h2 id="fixes-title">재생하며 찾아 고친 문제</h2>
