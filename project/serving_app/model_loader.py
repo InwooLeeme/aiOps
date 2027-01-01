@@ -9,9 +9,15 @@ from pathlib import Path
 from threading import RLock
 
 from data import weather
-from data.daily_features import ALL_FEATURES, FEATURE_COLUMNS, SEQ_LEN, SolarScaler
+from data.daily_features import (
+    ALL_FEATURES,
+    FEATURE_COLUMNS,
+    NUMERIC_COLUMNS,
+    SEQ_LEN,
+    SolarScaler,
+)
 
-from serving_app import regional, registry
+from serving_app import reference, regional, registry
 from serving_app.config import DEMO_MODEL_NAME, MODEL_DIR, MODEL_NAME
 from serving_app.fallback import FallbackModel
 
@@ -80,6 +86,13 @@ class LoadedModel:
     @property
     def uses_forecast(self) -> bool:
         return self.regional is not None or self.scaler.uses_forecast
+
+    @property
+    def required_columns(self) -> list[str]:
+        """예측에 필요한 관측. 14일 관측 모델은 모든 변수를 입력으로 쓴다."""
+        if self.regional:
+            return reference.required_columns(self.regional.reference)
+        return NUMERIC_COLUMNS
 
     def lookup_forecast(self, timestamp) -> dict | None:
         """이 모델이 쓰는 지점의 저장된 예보."""

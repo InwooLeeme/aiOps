@@ -11,7 +11,12 @@ from collections import deque
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from data.daily_features import decode_csv, parse_timestamp, sample_windows
+from data.daily_features import (
+    complete_point,
+    decode_csv,
+    parse_timestamp,
+    sample_windows,
+)
 from data.storage import latest_upload
 from fastapi import APIRouter, HTTPException, Query, Request
 
@@ -58,6 +63,8 @@ def predict(req: PredictRequest, request: Request):
     context = forecasts.forecast_context(sequence[-1]["timestamp"])
     if context["forecast_context"] == "future_input":
         raise HTTPException(422, "아직 관측할 수 없는 미래 시각의 입력입니다")
+    if not all(complete_point(p, model.required_columns) for p in sequence):
+        raise HTTPException(422, "현재 모델의 입력에는 풍속이 필요합니다")
     given = [req.target_forecast.model_dump()] if req.target_forecast else []
     try:
         value = model.predict_one(sequence, *given)
@@ -140,7 +147,7 @@ def evaluate_batch(
     if previous is None:
         previous = batch_history(dataset_hash, identity)
     observed_until = datetime.now(ZoneInfo("Asia/Seoul")).replace(tzinfo=None)
-    for window, target in sample_windows(rows):
+    for window, target in sample_windows(rows, columns=model.required_columns):
         if target["timestamp"] < start_timestamp:
             continue
         if parse_timestamp(target["timestamp"]) + timedelta(days=1) > observed_until:

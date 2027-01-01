@@ -8,23 +8,16 @@
 
 import numpy as np
 from data.capacity import NO_SCOPE, CapacityScope
-from data.daily_features import complete_point, parse_timestamp
+from data.daily_features import CORE_COLUMNS, complete_point, parse_timestamp
 
 from serving_app.fallback import FallbackModel, latest_capacity
-from serving_app.reference import expected_generation, fit_weights
+from serving_app.reference import expected_generation, fit_weights, required_columns
 
 WINDOW = 14
 MAX_SPAN_DAYS = 21
 MIN_OBSERVED = 7
 MAX_FALLBACK_SHARE = 0.5
 CAPACITY_CHANGE = 0.05
-WEATHER_COLUMNS = (
-    "capacity_mw",
-    "temperature",
-    "humidity",
-    "wind_speed",
-    "cloud_cover",
-)
 RETRAIN, HOLD, CHECK_DATA = "retrain", "hold", "check_data"
 
 
@@ -63,7 +56,7 @@ def fit(
     lookup=None,
 ):
     """train_end 전으로 기준을, [limit_start, limit_end)로 정상 범위를 정한다."""
-    usable = [r for r in rows if complete_point(r)]
+    usable = [r for r in rows if complete_point(r, CORE_COLUMNS)]
     train = [r for r in usable if r["timestamp"] < train_end]
     limit_start = limit_start or train_end
     normal = [r for r in usable if limit_start <= r["timestamp"] < limit_end]
@@ -113,11 +106,15 @@ def diagnose(records: list[dict], rows: list[dict], metadata: dict) -> dict | No
         return None
     fallback = FallbackModel.from_metadata({"fallback": reference["forecast_model"]})
     by_day = {r["timestamp"]: r for r in rows}
+    # 실제 발전량은 예측 기록에 연결된 값을 쓴다.
+    weather = [
+        c for c in required_columns(reference["weights"]) if c != "generation_mwh"
+    ]
     days = [
         (by_day[r["timestamp"]], float(r["actual"]))
         for r in records
         if r["timestamp"] in by_day
-        and all(by_day[r["timestamp"]].get(c) is not None for c in WEATHER_COLUMNS)
+        and all(by_day[r["timestamp"]].get(c) is not None for c in weather)
     ]
     share = sum(r.get("kind") == "fallback" for r in records) / len(records)
     bias = sum(r["predicted"] - r["actual"] for r in records)

@@ -60,7 +60,7 @@ def issue_forecast(path: Path) -> dict:
         capacity = latest_capacity(rows, today)
         if model.regional is None:
             window = validate_sequence([by_day[day] for day in days])
-        elif not complete_point(by_day[days[-1]]):
+        elif not complete_point(by_day[days[-1]], model.required_columns):
             raise ValueError("전날 관측이 완전하지 않습니다")
         elif capacity is None:
             raise ValueError("최근 설비용량이 없습니다")

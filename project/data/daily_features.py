@@ -29,6 +29,8 @@ NUMERIC_COLUMNS = [
     "wind_speed",
     "cloud_cover",
 ]
+# 공개 자료에 따라 풍속이 없다. 지역 모델은 풍속 없이도 학습·예측·진단한다.
+CORE_COLUMNS = [c for c in NUMERIC_COLUMNS if c != "wind_speed"]
 FEATURE_COLUMNS = NUMERIC_COLUMNS + ["year_sin", "year_cos"]
 # 예보를 쓰는 모델의 입력. 예보가 없던 기존 모델은 FEATURE_COLUMNS만 쓴다.
 ALL_FEATURES = FEATURE_COLUMNS + weather.FORECAST_FEATURES
@@ -200,13 +202,14 @@ def load_rows(csv_path: str | Path) -> list[dict]:
     return decode_csv(Path(csv_path).read_bytes())
 
 
-def complete_point(row: dict) -> bool:
-    return all(
-        row.get(col) is not None and math.isfinite(row[col]) for col in NUMERIC_COLUMNS
-    )
+def complete_point(row: dict, columns=NUMERIC_COLUMNS) -> bool:
+    """columns는 모델이 필요로 하는 관측. 생략하면 모든 변수를 요구한다."""
+    return all(row.get(col) is not None and math.isfinite(row[col]) for col in columns)
 
 
-def validate_sequence(rows: list[dict], seq_len: int = SEQ_LEN) -> list[dict]:
+def validate_sequence(
+    rows: list[dict], seq_len: int = SEQ_LEN, columns=NUMERIC_COLUMNS
+) -> list[dict]:
     normalized = validate_rows(rows)
     if len(normalized) != seq_len:
         raise ValueError(f"입력은 정확히 {seq_len}일이어야 합니다")
@@ -215,7 +218,7 @@ def validate_sequence(rows: list[dict], seq_len: int = SEQ_LEN) -> list[dict]:
     ]:
         raise ValueError("입력은 시간 오름차순이어야 합니다")
     for i, row in enumerate(normalized):
-        if not complete_point(row):
+        if not complete_point(row, columns):
             raise ValueError(
                 "입력 구간에 결측이 있습니다. 연속된 완전한 관측 구간을 사용하세요"
             )
@@ -226,7 +229,7 @@ def validate_sequence(rows: list[dict], seq_len: int = SEQ_LEN) -> list[dict]:
     return normalized
 
 
-def sample_windows(rows: list[dict], seq_len: int = SEQ_LEN):
+def sample_windows(rows: list[dict], seq_len: int = SEQ_LEN, columns=NUMERIC_COLUMNS):
     """정답의 미래 날씨를 읽지 않으며 결측/공백을 가로지르는 입력은 만들지 않는다."""
     run = 0
     previous = None
@@ -237,7 +240,7 @@ def sample_windows(rows: list[dict], seq_len: int = SEQ_LEN):
             run = 0
         if run >= seq_len and row.get("generation_mwh") is not None:
             yield rows[i - seq_len : i], row
-        run = run + 1 if complete_point(row) else 0
+        run = run + 1 if complete_point(row, columns) else 0
         previous = stamp
 
 
@@ -381,7 +384,8 @@ def build_sequences(rows, scaler, seq_len=SEQ_LEN):
     return x, y
 
 
-def dataset_summary(rows: list[dict]) -> dict:
+def dataset_summary(rows: list[dict], columns=NUMERIC_COLUMNS) -> dict:
+    """완전한 날은 columns, 즉 현재 모델이 필요로 하는 관측을 기준으로 센다."""
     values = [r["generation_mwh"] for r in rows if r["generation_mwh"] is not None]
     expected = (
         int(
@@ -409,6 +413,6 @@ def dataset_summary(rows: list[dict]) -> dict:
         },
         "unit": "MWh",
         "granularity": "daily",
-        "complete_days": sum(complete_point(r) for r in rows),
-        "incomplete_days": sum(not complete_point(r) for r in rows),
+        "complete_days": sum(complete_point(r, columns) for r in rows),
+        "incomplete_days": sum(not complete_point(r, columns) for r in rows),
     }
