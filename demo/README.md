@@ -1,5 +1,7 @@
 # 1년 운영 재생 데모
 
+배포 주소: https://ai-ops-eight.vercel.app/
+
 `project/replay/results`에 저장된 2025년 재생 결과를 날짜별로 보여 주는 정적 웹 페이지입니다. React, Vite, TypeScript로 만들었고 서버가 없습니다.
 **실시간 운영 화면이 아닙니다.** 날씨를 바꿔 보는 예측은 서비스와 같은 식을 브라우저에서 계산합니다.
 
