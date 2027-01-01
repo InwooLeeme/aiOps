@@ -132,7 +132,9 @@ def retrain_at(
         return {**result, "status": "gate_rejected"}
     try:
         # 결측된 target 기상값 대신 마지막 유효 평가 입력으로 로딩·추론 검증.
-        window, _ = list(sample_windows(history))[-1]
+        window, _ = list(sample_windows(history, columns=incumbent.required_columns))[
+            -1
+        ]
         if demo:
             model_loader.verify_demo_candidate(result["version"], incumbent, window)
             logger.info(

@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "project"))
 from daily_helpers import daily_rows as hourly_rows
+from data.daily_features import NUMERIC_COLUMNS
 from fastapi.testclient import TestClient
 from serving_app import model_loader
 from serving_app.main import app
@@ -41,6 +42,7 @@ class SimulationTests(unittest.TestCase):
                 "drift_threshold_mwh": 10.0,
             },
             predict_one=lambda w: 100.0,
+            required_columns=NUMERIC_COLUMNS,
         )
         for ctx in (
             patch.dict(os.environ, MODEL_SOURCE="mlflow", LOADING_MODE="lazy"),

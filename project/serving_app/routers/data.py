@@ -5,6 +5,7 @@ from pathlib import Path
 
 from data import weather
 from data.daily_features import (
+    NUMERIC_COLUMNS,
     SEQ_LEN,
     dataset_summary,
     decode_csv,
@@ -45,7 +46,16 @@ async def upload(request: Request, file: UploadFile = File(...)):
     feedback = await run_in_threadpool(
         forecasts.reconcile, forecasts.db_path(request), rows, background=True
     )
-    return {"filename": path.name, **dataset_summary(rows), "feedback": feedback}
+    return {
+        "filename": path.name,
+        **dataset_summary(rows, model_columns()),
+        "feedback": feedback,
+    }
+
+
+def model_columns():
+    """현재 모델이 필요로 하는 관측. 모델이 없으면 모든 변수를 요구한다."""
+    return getattr(model_loader._model_cache, "required_columns", NUMERIC_COLUMNS)
 
 
 def current_dataset():
@@ -66,7 +76,7 @@ def status():
         if exc.status_code == 404:
             return {"exists": False}
         raise
-    return {"filename": path.name, **dataset_summary(rows)}
+    return {"filename": path.name, **dataset_summary(rows, model_columns())}
 
 
 @router.get("/preview")
@@ -78,7 +88,9 @@ def preview():
     example = None
     for end in range(len(rows), SEQ_LEN - 1, -1):
         try:
-            window = validate_sequence(rows[end - SEQ_LEN : end])
+            window = validate_sequence(
+                rows[end - SEQ_LEN : end], columns=model_columns()
+            )
         except ValueError:
             continue
         forecast = lookup(weather.next_day(window[-1]["timestamp"]))
@@ -90,7 +102,7 @@ def preview():
     return {
         "filename": path.name,
         "source": "sample" if path.resolve() == SAMPLE_CSV.resolve() else "upload",
-        **dataset_summary(rows),
+        **dataset_summary(rows, model_columns()),
         "example": example,
         **(
             forecasts.forecast_context(example["sequence"][-1]["timestamp"])

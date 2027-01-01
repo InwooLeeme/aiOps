@@ -1,6 +1,6 @@
 """모델 개발에 쓰지 않은 2025년 자료와 하루 전 예보로 성능을 평가합니다.
 
-2025년 자료에는 풍속이 없어 2019~2024년 월평균으로 대신합니다. --scope-factor는 2024년
+2025년 자료에는 풍속이 없으며 채우지 않고 그대로 씁니다. --scope-factor는 2024년
 6월 이후 설비용량에 곱할 값입니다. 생략하면 서비스 설정을 쓰고, 1이면 보정하지 않습니다.
 """
 
@@ -36,9 +36,7 @@ def main(argv=None):
     if args.scope_factor is not None:
         os.environ["CAPACITY_SCOPE_FACTOR"] = str(args.scope_factor)
     scope = capacity.configured()
-    runtime = DATA.parent / "runtime"
-    forecasts = day_ahead(runtime / "day_ahead_2025.csv", weather.SINGLE_POINT)
-    region = day_ahead(runtime / "day_ahead_region_2025.csv", weather.REGION_POINTS)
+    region = weather.read_csv(DATA / "weather" / "jeju_region_day_ahead_2025.csv")
 
     from serving_app import fallback
     from serving_app.config import BASE_EPOCHS
@@ -50,20 +48,15 @@ def main(argv=None):
     model = LoadedModel(
         keras_model, prepared["scaler"], "evaluation", metadata=metadata
     )
-    main_forecasts = region if model.regional else forecasts
-    monthly_wind = {
-        month: fmean(
-            r["wind_speed"]
-            for r in past
-            if r["timestamp"][5:7] == month and r["wind_speed"] is not None
-        )
-        for month in (f"{m:02d}" for m in range(1, 13))
-    }
-    rows = past + [
-        {**r, "wind_speed": monthly_wind[r["timestamp"][5:7]]}
-        for r in load_rows(DATA / "aggregated" / "jeju_solar_daily_2025.csv")
-    ]
-    samples = [(w, t) for w, t in sample_windows(rows) if t["timestamp"] >= "2025"]
+    main_forecasts = region
+    if not model.regional:
+        path = DATA.parent / "runtime" / "day_ahead_2025.csv"
+        main_forecasts = day_ahead(path, weather.SINGLE_POINT)
+    rows = past + load_rows(DATA / "aggregated" / "jeju_solar_daily_2025.csv")
+    windows = sample_windows(rows, columns=model.required_columns)
+    samples = [(w, t) for w, t in windows if t["timestamp"] >= "2025"]
+    if not samples:
+        raise SystemExit("선택된 모델에 풍속이 필요해 2025년 자료로 평가할 수 없습니다")
     stamps = [t["timestamp"] for _, t in samples]
     actual = [t["generation_mwh"] for _, t in samples]
     predictions = {

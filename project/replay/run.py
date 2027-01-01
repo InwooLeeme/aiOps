@@ -21,7 +21,6 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from statistics import fmean
 
 import requests
 
@@ -41,19 +40,6 @@ EXCLUDED = ("runtime", "logs", "uploads", "models", "replay", "__pycache__")
 EXCLUDED_FILES = (OBSERVED.name, FORECASTS.name)
 SCENARIOS = {"normal": (), "incidents": cases.INCIDENTS}
 COLUMNS = [*COLUMN_MAP.values(), "granularity"]
-
-
-def fill_wind(rows: list[dict], past: list[dict]) -> list[dict]:
-    """2025년 자료에 없는 풍속은 2019~2024년의 같은 달 평균으로 대신한다."""
-    monthly = {
-        month: fmean(
-            r["wind_speed"]
-            for r in past
-            if r["timestamp"][5:7] == month and r["wind_speed"] is not None
-        )
-        for month in (f"{m:02d}" for m in range(1, 13))
-    }
-    return [{**r, "wind_speed": monthly[r["timestamp"][5:7]]} for r in rows]
 
 
 def to_csv(rows: list[dict]) -> bytes:
@@ -321,7 +307,7 @@ def play_day(service, world: World, today: date, state: dict) -> dict:
 
 def replay(name, workdir: Path, start: date, count: int, fixed_model=False) -> dict:
     past = load_rows(HISTORY)
-    observed = fill_wind(load_rows(OBSERVED), past)
+    observed = load_rows(OBSERVED)
     world = World(past, observed, SCENARIOS[name])
     service = Service(workdir, fixed_model)
     service.prepare(to_csv(world.until(start - timedelta(days=1))))

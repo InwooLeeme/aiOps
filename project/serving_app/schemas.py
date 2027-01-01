@@ -3,7 +3,12 @@
 from typing import Literal
 
 from data import weather
-from data.daily_features import SEQ_LEN, parse_timestamp, validate_sequence
+from data.daily_features import (
+    CORE_COLUMNS,
+    SEQ_LEN,
+    parse_timestamp,
+    validate_sequence,
+)
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
@@ -15,7 +20,8 @@ class DailyPoint(BaseModel):
     capacity_mw: float = Field(gt=0)
     temperature: float
     humidity: float = Field(ge=0, le=100)
-    wind_speed: float = Field(ge=0)
+    # 풍속이 필요한 모델인지는 예측할 때 확인한다.
+    wind_speed: float | None = Field(default=None, ge=0)
     cloud_cover: float = Field(ge=0, le=10)
 
     @field_validator("timestamp")
@@ -47,7 +53,7 @@ class PredictRequest(BaseModel):
 
     @model_validator(mode="after")
     def continuous_days(self):
-        validate_sequence([r.model_dump() for r in self.sequence])
+        validate_sequence([r.model_dump() for r in self.sequence], columns=CORE_COLUMNS)
         return self
 
 
