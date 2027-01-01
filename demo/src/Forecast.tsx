@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 
 import modelData from "./data/model.json";
 import { mwh, shortDate } from "./format.ts";
@@ -21,10 +21,9 @@ const RANGE = Object.fromEntries(
   }),
 );
 
-export function Forecast({ index }: { index: number }) {
+export function Forecast({ index, recorded }: { index: number; recorded?: number }) {
   const original = model.inputs[index];
   const [input, setInput] = useState(original);
-  useEffect(() => setInput(original), [original]);
   const before = predict(model, original);
   const after = predict(model, input);
   const difference = after - before;
@@ -63,6 +62,12 @@ export function Forecast({ index }: { index: number }) {
               ? `원래 예보의 ${mwh(before)}보다 ${mwh(Math.abs(difference))} ${difference >= 0 ? "많음" : "적음"}`
               : "원래 예보로 계산한 값"}
           </p>
+          {recorded !== undefined && Math.abs(recorded - before) >= 1 && (
+            <p>
+              위 기록의 예측({mwh(recorded)})과 다릅니다. 기록은 그때의 모델과 입력으로, 여기서는 지금 모델과 평상시 입력으로
+              계산합니다.
+            </p>
+          )}
           <button type="button" disabled={!changed} onClick={() => setInput(original)}>
             원래 예보로 되돌리기
           </button>

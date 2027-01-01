@@ -40,7 +40,7 @@ export interface Run {
     rmse: number;
     wape: number;
     scored: number;
-    persistenceRmse: number;
+    persistenceWape: number;
     alertDays: number;
   };
   days: Day[];

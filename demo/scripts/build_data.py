@@ -63,7 +63,7 @@ def run(path: str) -> dict:
             "rmse": summary["accuracy"]["rmse"],
             "wape": summary["accuracy"]["wape_pct"],
             "scored": summary["accuracy"]["n"],
-            "persistenceRmse": summary["persistence"]["rmse"],
+            "persistenceWape": summary["persistence"]["wape_pct"],
             "alertDays": summary["alert_days"],
         },
         "days": [compact(day) for day in source["days"]],
