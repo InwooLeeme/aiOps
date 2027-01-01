@@ -278,5 +278,30 @@ class WeatherForecastTests(unittest.TestCase):
         self.assertEqual(get.call_args.args, ("2030-01-15", "2030-01-15"))
 
 
+class ModelForecastTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def test_model_is_sent_only_when_chosen(self):
+        with patch.object(weather, "_request", return_value=[]) as request:
+            with patch.object(weather, "_average", return_value={}):
+                weather.fetch_day_ahead("2024-01-01", "2024-01-01")
+                weather.fetch_day_ahead("2024-01-01", "2024-01-01", model="gfs_global")
+        default, chosen = request.call_args_list
+        self.assertNotIn("models", default.kwargs)
+        self.assertEqual(chosen.kwargs["models"], "gfs_global")
+
+    def test_collection_resumes_and_skips_saved_chunks(self):
+        from scripts import fetch_model_forecasts as script
+
+        def fetch(start, end, points, model):
+            return {start: POINT, end: POINT}
+
+        with patch.object(weather, "fetch_day_ahead", side_effect=fetch) as called:
+            for _ in range(2):
+                count = script.collect("a", "2024-01-01", "2024-01-02", self.root)
+        self.assertEqual((count, called.call_count), (2, 1))
+
+
 if __name__ == "__main__":
     unittest.main()
