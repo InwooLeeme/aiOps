@@ -34,6 +34,23 @@ jobs:
       - run: node tests/dashboard_ui.cjs
       - run: node tests/prediction_ui.cjs
 
+  demo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: demo
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: demo/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+
   docker:
     runs-on: ubuntu-latest
     timeout-minutes: 25
