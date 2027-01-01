@@ -38,6 +38,10 @@ docker compose -f project/serving_app/docker-compose.yml up --build -d
 빈 환경에서는 최초 학습·검증에 시간이 필요합니다. 이미 일별 JejuSolarDailyPredictor Production 모델이 있으면
 재사용합니다. 대시보드의 정상/드리프트 버튼은 시연용이며 운영 모델을 교체하지 않습니다.
 
+## 데모
+
+[demo](demo/README.md)는 저장된 2025년 재생 결과를 보여 주는 정적 웹 페이지입니다. 실시간 운영 화면이 아니며 서버 없이 배포합니다.
+
 ## 검증
 
 ```bash
